@@ -993,6 +993,76 @@ async def get_trade_fills(
 
 
 # ---------------------------------------------------------------------------
+# MCP Tool — working orders (the stop resting behind each open position)
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+async def get_working_orders(
+    symbols: str | None = None,
+    account: str | None = None,
+    role: str | None = None,
+    limit: int = 500,
+) -> dict:
+    """Get the orders still resting at the broker: stops, targets and unfilled entries.
+
+    Read-only. Rows come from the broker activity tables the account activity
+    poller refreshes every 15 minutes in market hours from the Schwab Trader API,
+    so an order placed, moved or cancelled since the last poll is not reflected:
+    synced_at and sync_age_seconds say how old the picture is. Nothing here places,
+    changes or cancels an order.
+
+    Each row is one order, or one child of an OCO or trigger bracket, whose status
+    is not finished (WORKING, AWAITING_PARENT_ORDER, AWAITING_STOP_CONDITION,
+    PENDING_ACTIVATION, QUEUED and the like). role is "stop" (a closing STOP,
+    STOP_LIMIT or TRAILING_STOP), "target" (a closing LIMIT), "entry" (an opening
+    order) or "other". stop_price is the trigger of a stop; price is the limit of a
+    target, an entry or a stop-limit. A trailing stop carries stop_price_offset and
+    its link basis and type instead of a fixed stop_price. strike is "580" or, for
+    a vertical, "580/585"; option_symbol is the primary leg.
+
+    Args:
+        symbols: Comma list of underlyings to keep, e.g. "IWM,SPY". Omit for all.
+        account: Account label to keep, e.g. "Options" or "IRA". Omit for every account.
+        role: Comma list of roles to keep, e.g. "stop" or "stop,target". Omit for all.
+        limit: Most rows to return (default 500, at most 2000).
+
+    Returns:
+        {"columns": [...], "rows": [{...}], "count": n, "truncated",
+        "unconfirmed_older_orders" (orders entered before the poller's 7-day order
+        window, left out because their status is no longer re-read), "synced_at"
+        (end of the poller's last good run, display zone), "sync_age_seconds",
+        "as_of", "display_tz", "source": "broker_orders"}, newest order first.
+        Returns an error object with error_code if the caller is not provisioned
+        or the table cannot be read.
+    """
+    from app.services.working_orders import list_working_order_rows
+
+    t0 = time.monotonic()
+    user_id = _get_mcp_user_id()
+    if not user_id:
+        return {"error": True, "error_code": "UNAUTHENTICATED", "message": "No provisioned user for this token."}
+    keep_symbols = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()] or None
+    keep_roles = [r.strip().lower() for r in (role or "").split(",") if r.strip()] or None
+    try:
+        async with async_session() as db:
+            result = await list_working_order_rows(db, user_id, keep_symbols, account, keep_roles, limit)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            await mcp_tool_observability("get_working_orders", ticker=None, user_id=user_id,
+                                         latency_ms=latency_ms, success=True, db=db)
+        return result
+    except Exception as e:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        try:
+            async with async_session() as db:
+                await mcp_tool_observability("get_working_orders", ticker=None, user_id=user_id,
+                                             latency_ms=latency_ms, success=False, error_code="DB_UNAVAILABLE", db=db)
+        except Exception:
+            pass
+        return {"error": True, "error_code": "DB_UNAVAILABLE", "message": str(e)}
+
+
+# ---------------------------------------------------------------------------
 # MCP Tool — underlying price bars (Schwab /pricehistory through get_bars)
 # ---------------------------------------------------------------------------
 
