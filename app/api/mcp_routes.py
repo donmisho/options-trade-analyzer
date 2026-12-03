@@ -1285,6 +1285,141 @@ async def get_signals(symbols: str | None = None, status: str | None = None) -> 
         return {"error": True, "error_code": "DB_UNAVAILABLE", "message": str(e)}
 
 
+SIGNAL_HISTORY_COLUMNS = [
+    "id", "session_date", "evaluated_at", "symbol", "variant", "status", "direction", "prev_status",
+    "prev_direction", "message", "price", "vwap", "trend_15m", "push_bar_at", "push", "push_pct_atr",
+    "push_strong", "volume_ratio", "volume_ratio_today", "volume_ratio_slot", "atr", "prev_close",
+    "net_change", "atr_used_pct", "range_used_pct", "gate_trend", "gate_push", "gate_volume", "gate_room",
+    "gate_contract", "option_symbol", "put_call", "expiration", "dte", "strike", "delta",
+    "option_bid", "option_ask", "option_mid", "spread_pct", "last_bar_at", "rules",
+]
+_SIGNAL_HISTORY_TIME_COLUMNS = ("evaluated_at", "push_bar_at", "last_bar_at")
+_SIGNAL_HISTORY_MAX_ROWS = 20000
+
+
+@mcp.tool()
+async def get_signal_history(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    symbols: str | None = None,
+    variant: str | None = None,
+    status: str | None = None,
+    limit: int = 5000,
+) -> dict:
+    """Get the entry signal monitor's history: one row per status change.
+
+    The monitor (see get_signals) appends a row whenever a watched underlying's
+    status or direction changes, and at its first evaluation of each New York
+    session, so each session stands on its own: the state at any minute is the
+    last row at or before it. Two variants are logged side by side:
+
+      "live"    the gates get_signals serves; volume is judged against the
+                average of today's earlier 5-minute bars.
+      "slot20"  a shadow, logged only: the same gates, but volume is judged
+                against the mean of the same 5-minute slot over the prior 20
+                sessions (needs 5).
+
+    Each row carries the measures and gates as in get_signals, volume_ratio (the
+    ratio that variant's gate used) plus both volume_ratio_today and
+    volume_ratio_slot, prev_status and prev_direction (null on the session's
+    first row), the contract when one was judged, and rules: the thresholds in
+    force with the volume baseline. For the 2.0x volume threshold, filter
+    slot20 signal rows on volume_ratio >= 2.0.
+
+    Args:
+        start_date: First session date to include, YYYY-MM-DD. Omit for all.
+        end_date: Last session date to include, YYYY-MM-DD.
+        symbols: Comma list of underlyings to keep, e.g. "IWM,NVDA". Omit for all.
+        variant: "live" or "slot20". Omit for both.
+        status: Comma list of statuses to keep, e.g. "signal,no_contract". Omit for all.
+        limit: Most rows to return (default 5000, at most 20000). The oldest are kept.
+
+    Returns:
+        {"columns": [...], "rows": [{...}], "count", "truncated", "as_of",
+        "display_tz", "source": "entry_signal_events"}, oldest first. Times are
+        in the display zone. Returns an error object with error_code if the
+        caller is not provisioned, the dates are malformed or the table cannot
+        be read.
+    """
+    import json
+
+    from app.models.database import EntrySignalEvent
+    from app.services.broker_activity import zone
+    from app.services.trade_fills import parse_day
+
+    t0 = time.monotonic()
+    user_id = _get_mcp_user_id()
+    if not user_id:
+        return {"error": True, "error_code": "UNAUTHENTICATED", "message": "No provisioned user for this token."}
+    try:
+        start, end = parse_day(start_date), parse_day(end_date)
+    except ValueError as e:
+        return {"error": True, "error_code": "BAD_DATE", "message": str(e)}
+    keep_variant = (variant or "").strip().lower()
+    if keep_variant and keep_variant not in ("live", "slot20"):
+        return {"error": True, "error_code": "BAD_VARIANT", "message": 'variant must be "live" or "slot20"'}
+
+    display = zone(settings.broker_activity_display_tz)
+
+    def local_iso(moment: Optional[datetime]) -> Optional[str]:
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(display).isoformat(timespec="seconds")
+
+    keep_symbols = sorted({s.strip().upper() for s in (symbols or "").split(",") if s.strip()})
+    keep_status = sorted({s.strip().lower() for s in (status or "").split(",") if s.strip()})
+    cap = max(1, min(int(limit or 5000), _SIGNAL_HISTORY_MAX_ROWS))
+    query = select(EntrySignalEvent).where(EntrySignalEvent.user_id == user_id)
+    if start:
+        query = query.where(EntrySignalEvent.session_date >= start)
+    if end:
+        query = query.where(EntrySignalEvent.session_date <= end)
+    if keep_symbols:
+        query = query.where(EntrySignalEvent.symbol.in_(keep_symbols))
+    if keep_variant:
+        query = query.where(EntrySignalEvent.variant == keep_variant)
+    if keep_status:
+        query = query.where(EntrySignalEvent.status.in_(keep_status))
+    query = query.order_by(EntrySignalEvent.evaluated_at, EntrySignalEvent.id).limit(cap + 1)
+    try:
+        async with async_session() as db:
+            found = (await db.execute(query)).scalars().all()
+            await mcp_tool_observability("get_signal_history", ticker=None, user_id=user_id,
+                                         latency_ms=int((time.monotonic() - t0) * 1000), success=True, db=db)
+    except Exception as e:
+        try:
+            async with async_session() as db:
+                await mcp_tool_observability("get_signal_history", ticker=None, user_id=user_id,
+                                             latency_ms=int((time.monotonic() - t0) * 1000), success=False,
+                                             error_code="DB_UNAVAILABLE", db=db)
+        except Exception:
+            pass
+        return {"error": True, "error_code": "DB_UNAVAILABLE", "message": str(e)}
+
+    rows = []
+    for r in found[:cap]:
+        row = {c: getattr(r, c, None) for c in SIGNAL_HISTORY_COLUMNS if c != "rules"}
+        for c in _SIGNAL_HISTORY_TIME_COLUMNS:
+            row[c] = local_iso(row[c])
+        row["session_date"] = r.session_date.isoformat() if r.session_date else None
+        try:
+            row["rules"] = json.loads(r.rules_json) if r.rules_json else None
+        except ValueError:
+            row["rules"] = None
+        rows.append({c: row[c] for c in SIGNAL_HISTORY_COLUMNS})
+    return {
+        "columns": SIGNAL_HISTORY_COLUMNS,
+        "rows": rows,
+        "count": len(rows),
+        "truncated": len(found) > cap,
+        "as_of": local_iso(datetime.now(timezone.utc)),
+        "display_tz": settings.broker_activity_display_tz,
+        "source": "entry_signal_events",
+    }
+
+
 # ---------------------------------------------------------------------------
 # MCP Tool — Schwab connection + poller status (dashboard header pill)
 # ---------------------------------------------------------------------------

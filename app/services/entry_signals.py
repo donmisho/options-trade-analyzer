@@ -13,15 +13,29 @@ and, given an option chain, which contract fits (DTE, delta, spread). The signal
 monitor (app/agents/signal_monitor.py) feeds it and stores the answer; the
 dashboard only displays it.
 
+The volume gate can be judged against one of two baselines (OTA-862): "today",
+the average of the completed 5-minute bars before the push bar today (the live
+gate), or "slot", the mean volume of the same 5-minute slot over the prior
+sessions (the time-of-day baseline the monitor runs as a logged shadow). Both
+ratios are reported whichever one gates.
+
 Bars are in the provider's shape: {"datetime": epoch ms (bar start), "open",
 "high", "low", "close", "volume"}.
 """
 
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-from app.services.price_bars import aggregate, to_utc
+from app.services.broker_activity import MARKET_TZ, zone
+from app.services.price_bars import aggregate, bar_session, to_utc
+
+# The time-of-day volume baseline: the same 5-minute slot over up to this many
+# prior sessions, and the fewest sessions that make a baseline. Same definition as
+# tools/replay_entry_gates.py in the Short-DTE Trade Lab repo.
+SLOT_SESSIONS = 20
+SLOT_MIN_SESSIONS = 5
+VOLUME_BASELINES = ("today", "slot")
 
 
 @dataclass(frozen=True)
@@ -72,6 +86,37 @@ def completed(bars: list[dict], minutes: int, now: datetime) -> list[dict]:
     return [b for b in bars if to_utc(b["datetime"]) + length <= now]
 
 
+def slot_of(bar_start_utc: datetime) -> int:
+    """The 5-minute slot of a bar start, counted from 09:30 New York (09:30 is 0, 09:35 is 1)."""
+    local = _aware(bar_start_utc).astimezone(zone(MARKET_TZ))
+    return (local.hour * 60 + local.minute - 570) // 5
+
+
+def slot_volume_baseline(bars_5m: Iterable[dict], before: date, early_closes: frozenset = frozenset(),
+                         sessions: int = SLOT_SESSIONS, min_sessions: int = SLOT_MIN_SESSIONS) -> dict[int, float]:
+    """
+    Slot -> mean volume of that 5-minute slot over the last `sessions` regular
+    sessions before `before` that have the slot. A slot seen on fewer than
+    `min_sessions` sessions has no baseline and is left out. Bars are 5-minute
+    bars in the provider's shape; pre- and post-market bars are ignored.
+    """
+    by_slot: dict[int, list[tuple[date, float]]] = {}
+    for b in bars_5m:
+        start = to_utc(b["datetime"])
+        day, session = bar_session(start, early_closes)
+        if session != "reg" or day >= before:
+            continue
+        slot = slot_of(start)
+        if slot >= 0:
+            by_slot.setdefault(slot, []).append((day, float(b.get("volume") or 0)))
+    out: dict[int, float] = {}
+    for slot, seen in by_slot.items():
+        last = sorted(seen)[-sessions:]
+        if len(last) >= min_sessions:
+            out[slot] = sum(v for _, v in last) / len(last)
+    return out
+
+
 def trend_15m(bars_15m: list[dict]) -> Optional[str]:
     """
     'up' when the last completed 15-minute bar closed above its open and above the
@@ -89,7 +134,9 @@ def trend_15m(bars_15m: list[dict]) -> Optional[str]:
 
 
 def evaluate_underlying(bars_1m: list[dict], atr: Optional[float], prev_close: Optional[float],
-                        now: datetime, rules: EntryRules = EntryRules()) -> dict:
+                        now: datetime, rules: EntryRules = EntryRules(),
+                        slot_volumes: Optional[dict[int, float]] = None,
+                        volume_baseline: str = "today") -> dict:
     """
     The underlying's side of the entry: measures, the four gates and a status.
 
@@ -97,13 +144,21 @@ def evaluate_underlying(bars_1m: list[dict], atr: Optional[float], prev_close: O
     yet), 'idle', or 'no_data' when something needed is missing (see message).
     direction is 'call' or 'put': the push bar's side once it qualifies, otherwise
     the side the trend points to. A gate is None when it cannot be judged.
+
+    volume_baseline picks the ratio the volume gate uses: 'today' (the bars before
+    the push bar today) or 'slot' (slot_volumes, from slot_volume_baseline).
+    volume_ratio is the ratio that gated; volume_ratio_today and volume_ratio_slot
+    are both reported, the second only when slot_volumes is given.
     """
+    if volume_baseline not in VOLUME_BASELINES:
+        raise ValueError(f"volume_baseline must be one of {VOLUME_BASELINES}")
     now = _aware(now)
     bars = sorted(completed(bars_1m, 1, now), key=lambda b: int(b["datetime"]))
     out = {
         "status": "no_data", "direction": None, "message": None,
         "price": None, "last_bar_utc": None, "vwap": None, "trend_15m": None,
         "push_bar_utc": None, "push": None, "push_pct_atr": None, "push_strong": None, "volume_ratio": None,
+        "volume_ratio_today": None, "volume_ratio_slot": None,
         "atr": _round(atr, 4), "prev_close": prev_close, "net_change": None,
         "atr_used_pct": None, "range_used_pct": None,
         "gate_trend": None, "gate_push": None, "gate_volume": None, "gate_room": None,
@@ -143,8 +198,15 @@ def evaluate_underlying(bars_1m: list[dict], atr: Optional[float], prev_close: O
         if len(before) >= rules.volume_min_bars:
             average = sum(b["volume"] for b in before) / len(before)
             if average > 0:
-                out["volume_ratio"] = _round(bar["volume"] / average, 2)
-                out["gate_volume"] = out["volume_ratio"] >= rules.volume_ratio_min
+                out["volume_ratio_today"] = _round(bar["volume"] / average, 2)
+        if slot_volumes is not None:
+            usual = slot_volumes.get(slot_of(to_utc(bar["datetime"])))
+            if usual and usual > 0:
+                out["volume_ratio_slot"] = _round(bar["volume"] / usual, 2)
+        ratio = out["volume_ratio_slot"] if volume_baseline == "slot" else out["volume_ratio_today"]
+        if ratio is not None:
+            out["volume_ratio"] = ratio
+            out["gate_volume"] = ratio >= rules.volume_ratio_min
 
     trend_side = None
     if vwap is not None and trend in ("up", "down"):
@@ -167,6 +229,10 @@ def evaluate_underlying(bars_1m: list[dict], atr: Optional[float], prev_close: O
         out["status"] = "watch"
     else:
         out["status"] = "idle"
+    if (volume_baseline == "slot" and out["gate_push"] and out["gate_volume"] is None
+            and out["message"] is None):
+        out["message"] = ("no time-of-day volume baseline for the push bar's slot" if slot_volumes
+                          else "no time-of-day volume baseline")
     return out
 
 
