@@ -1,9 +1,13 @@
 """Entry signal rules: VWAP, 15-minute trend, 5-minute push, volume, ATR room, contract pick."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
 
 from app.services.entry_signals import (
-    EntryRules, evaluate_underlying, pick_contract, session_vwap, spread_pct, trend_15m,
+    EntryRules, evaluate_underlying, pick_contract, session_vwap, slot_of, slot_volume_baseline, spread_pct,
+    trend_15m,
 )
 
 UTC = timezone.utc
@@ -128,3 +132,69 @@ def test_pick_says_why_nothing_fits():
     assert pick_contract([contract(7, 0.30, 1.99, 2.01)], "call")[1] == "no call with delta 0.45 to 0.65"
     assert pick_contract([contract(7, 0.55, 2.00, 2.30)], "call")[1] == "no call with a spread within 3% of the mid"
     assert pick_contract([contract(7, 0.55, 2.00, 2.30)], "call", EntryRules(spread_max_pct=20))[0] is not None
+
+
+# --- The time-of-day volume baseline (OTA-862) ---
+
+NY = ZoneInfo("America/New_York")
+TODAY = date(2026, 11, 24)
+
+
+def five(day, slot, volume, at=None):
+    """A 5-minute bar on New York date `day` at `slot` from 09:30 (or at wall-clock `at`)."""
+    start = datetime.combine(day, at or time(9, 30), tzinfo=NY) + (timedelta(0) if at else timedelta(minutes=5 * slot))
+    return {"datetime": int(start.timestamp() * 1000), "open": 1, "high": 1, "low": 1, "close": 1, "volume": volume}
+
+
+def weekdays_before(day, n):
+    out = []
+    while len(out) < n:
+        day -= timedelta(days=1)
+        if day.weekday() < 5:
+            out.append(day)
+    return sorted(out)
+
+
+def test_slot_counts_five_minute_bars_from_the_open():
+    assert slot_of(OPEN) == 0
+    assert slot_of(OPEN + timedelta(minutes=35)) == 7
+    assert slot_of(OPEN + timedelta(minutes=39)) == 7
+    assert slot_of(OPEN - timedelta(minutes=5)) < 0
+
+
+def test_slot_baseline_takes_the_last_20_prior_sessions_and_needs_5():
+    days = weekdays_before(TODAY, 25)                        # crosses the 11-01 clock change
+    bars = [five(d, 7, 100 * (i + 1)) for i, d in enumerate(days)]
+    bars += [five(d, 8, 50) for d in days[-4:]]              # only four sessions: no baseline
+    bars += [five(TODAY, 7, 999_999)]                        # today is never in its own baseline
+    bars += [five(days[-1], 0, 999_999, at=time(9, 0))]      # pre-market is ignored
+    out = slot_volume_baseline(bars, TODAY)
+    assert set(out) == {7}
+    assert out[7] == sum(100 * (i + 1) for i in range(5, 25)) / 20
+    assert slot_volume_baseline(bars, TODAY, min_sessions=4)[8] == 50
+
+
+def test_the_baseline_picks_which_ratio_gates():
+    # The push bar is slot 7 at 1,500 against 500 a bar earlier today: 3.0 on the live baseline.
+    quiet = {7: 3000.0}
+    live = evaluate_underlying(session(), ATR, PREV_CLOSE, NOW, slot_volumes=quiet)
+    shadow = evaluate_underlying(session(), ATR, PREV_CLOSE, NOW, slot_volumes=quiet, volume_baseline="slot")
+    assert live["status"] == "ready" and live["volume_ratio"] == 3.0
+    assert (live["volume_ratio_today"], live["volume_ratio_slot"]) == (3.0, 0.5)
+    assert shadow["status"] == "watch" and shadow["gate_volume"] is False and shadow["volume_ratio"] == 0.5
+    assert (shadow["volume_ratio_today"], shadow["volume_ratio_slot"]) == (3.0, 0.5)
+
+    # A bar no bigger than today's earlier ones, but twice its usual slot: only the shadow passes.
+    flat = session(push_volume=100)
+    assert evaluate_underlying(flat, ATR, PREV_CLOSE, NOW, slot_volumes={7: 250.0})["status"] == "watch"
+    alone = evaluate_underlying(flat, ATR, PREV_CLOSE, NOW, slot_volumes={7: 250.0}, volume_baseline="slot")
+    assert alone["status"] == "ready" and alone["volume_ratio"] == 2.0 and alone["volume_ratio_today"] == 1.0
+
+
+def test_no_slot_baseline_leaves_the_shadow_volume_gate_unjudged():
+    out = evaluate_underlying(session(), ATR, PREV_CLOSE, NOW, slot_volumes={}, volume_baseline="slot")
+    assert out["gate_push"] is True and out["gate_volume"] is None and out["volume_ratio"] is None
+    assert out["status"] == "watch" and "baseline" in out["message"]
+    assert evaluate_underlying(session(), ATR, PREV_CLOSE, NOW)["volume_ratio_slot"] is None
+    with pytest.raises(ValueError):
+        evaluate_underlying(session(), ATR, PREV_CLOSE, NOW, volume_baseline="week")

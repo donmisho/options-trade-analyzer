@@ -1,18 +1,20 @@
-"""Entry signal monitor: the one-minute run against in-memory SQLite with a fake provider, and get_signals."""
+"""Entry signal monitor: the one-minute run against in-memory SQLite with a fake provider, get_signals,
+and the signal history with its time-of-day shadow (OTA-862)."""
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.agents.signal_monitor as signal_monitor
 import app.api.mcp_routes as mcp_routes
 from app.agents.signal_monitor import SignalMonitor, in_signal_hours, watched_symbols
 from app.core.config import settings
-from app.models.database import Base, EntrySignal, User
+from app.models.database import Base, EntrySignal, EntrySignalEvent, User
 
 UTC = timezone.utc
 USER = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -62,8 +64,9 @@ def call(dte, delta, bid, ask, symbol="IWM   261201C00100000"):
 
 
 class FakeProvider:
-    def __init__(self, minute_bars, chain=None):
+    def __init__(self, minute_bars, chain=None, five_minute=None):
         self.minute_bars = minute_bars       # symbol -> bars, or an Exception
+        self.five_minute = five_minute or {} # symbol -> prior sessions' 5-minute bars, or an Exception
         self.chain = chain or []
         self.bar_calls, self.chain_calls = [], []
 
@@ -71,7 +74,7 @@ class FakeProvider:
         self.bar_calls.append((symbol, frequency))
         if frequency == "1d":
             return daily_candles()
-        answer = self.minute_bars.get(symbol, [])
+        answer = (self.five_minute if frequency == "5m" else self.minute_bars).get(symbol, [])
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -246,3 +249,196 @@ async def test_get_signals_serves_only_the_callers_rows(db, monkeypatch):
         assert (await mcp_routes.get_signals())["error_code"] == "UNAUTHENTICATED"
     finally:
         mcp_routes.init_mcp_signal_monitor(None)
+
+
+# --- Signal history and the time-of-day shadow (OTA-862) ---
+
+NY = ZoneInfo("America/New_York")
+
+
+def prior_sessions(volume, slots=range(0, 12)):
+    """The twenty weekdays before 11-24, each slot at `volume`: the shadow's baseline is `volume` per slot."""
+    day, sessions, out = date(2026, 11, 24), 0, []
+    while sessions < 20:
+        day -= timedelta(days=1)
+        if day.weekday() >= 5:
+            continue
+        sessions += 1
+        open_ = datetime(day.year, day.month, day.day, 9, 30, tzinfo=NY)
+        out += [{"datetime": ms(open_ + timedelta(minutes=5 * k)), "open": 1, "high": 1, "low": 1, "close": 1,
+                 "volume": volume} for k in slots]
+    return out
+
+
+async def events(session):
+    session.expire_all()
+    return (await session.execute(select(EntrySignalEvent).order_by(EntrySignalEvent.id))).scalars().all()
+
+
+def by_key(rows):
+    return {(r.symbol, r.variant): r for r in rows}
+
+
+@pytest.mark.asyncio
+async def test_each_symbol_and_variant_is_logged_once_and_a_repeat_logs_nothing(db):
+    # Push bar 1,500 against 500 earlier today (3.0) and 3,000 usual for its slot (0.5).
+    provider = FakeProvider({"IWM": pushing_session(), "SPY": pushing_session(push=0.05, push_volume=100)},
+                            chain=[call(7, 0.55, 2.99, 3.01)],
+                            five_minute={"IWM": prior_sessions(3000), "SPY": prior_sessions(3000)})
+    clock = {"now": NOW}
+    monitor = SignalMonitor(provider, now=lambda: clock["now"])
+    result = await monitor.run(db)
+    assert result.logged == 4 and result.history_error is None
+
+    rows = by_key(await events(db))
+    live, shadow = rows[("IWM", "live")], rows[("IWM", "slot20")]
+    assert (live.status, live.direction, live.prev_status, live.user_id) == ("signal", "call", None, USER)
+    assert (live.volume_ratio, live.volume_ratio_today, live.volume_ratio_slot) == (3.0, 3.0, 0.5)
+    assert live.option_symbol == "IWM   261201C00100000" and live.session_date == date(2026, 11, 24)
+    assert live.evaluated_at == NOW.replace(tzinfo=None) and '"volume_baseline": "today"' in live.rules_json
+    assert (shadow.status, shadow.gate_volume, shadow.volume_ratio, shadow.option_symbol) == ("watch", False, 0.5, None)
+    assert '"volume_baseline": "slot"' in shadow.rules_json and '"volume_slot_sessions": 20' in shadow.rules_json
+    assert rows[("SPY", "live")].status == "watch" and rows[("SPY", "slot20")].status == "watch"
+    # The live row get_signals serves is the as-built one.
+    assert (await rows_by_symbol(db))["IWM"].status == "signal"
+
+    clock["now"] = NOW + timedelta(minutes=1)
+    assert (await monitor.run(db)).logged == 0
+    assert len(await events(db)) == 4
+    assert sum(1 for c in provider.bar_calls if c[1] == "5m") == 2          # once per symbol per day
+
+
+@pytest.mark.asyncio
+async def test_a_change_is_logged_with_the_status_before_it(db):
+    quiet = {"IWM": pushing_session(push=0.05, push_volume=100), "SPY": pushing_session(push=0.05, push_volume=100)}
+    provider = FakeProvider(quiet, chain=[call(7, 0.55, 2.99, 3.01)])
+    clock = {"now": NOW}
+    monitor = SignalMonitor(provider, now=lambda: clock["now"])
+    await monitor.run(db)
+    provider.minute_bars["IWM"] = pushing_session()
+    clock["now"] = NOW + timedelta(minutes=1)
+    result = await monitor.run(db)
+
+    changed = [e for e in await events(db) if e.prev_status is not None]
+    assert result.logged == 1 and len(changed) == 1                      # no 5m bars: the shadow stays on watch
+    assert (changed[0].symbol, changed[0].variant, changed[0].prev_status, changed[0].status) == ("IWM", "live", "watch", "signal")
+    assert changed[0].prev_direction == "call" and changed[0].evaluated_at == clock["now"].replace(tzinfo=None)
+
+
+@pytest.mark.asyncio
+async def test_the_shadow_reads_a_chain_only_when_it_alone_passes(db):
+    # IWM: 500 against 500 earlier today (1.0) but twice its usual 250 (2.0). SPY: both pass, one chain read.
+    provider = FakeProvider({"IWM": pushing_session(push_volume=100), "SPY": pushing_session()},
+                            chain=[call(7, 0.55, 2.99, 3.01)],
+                            five_minute={"IWM": prior_sessions(250), "SPY": prior_sessions(500)})
+    await SignalMonitor(provider, now=lambda: NOW).run(db)
+    rows = by_key(await events(db))
+    assert rows[("IWM", "live")].status == "watch" and rows[("IWM", "slot20")].status == "signal"
+    assert rows[("IWM", "slot20")].volume_ratio == 2.0 and rows[("IWM", "slot20")].dte == 7
+    assert rows[("SPY", "live")].status == "signal" and rows[("SPY", "slot20")].status == "signal"
+    assert sorted(provider.chain_calls) == [("IWM", 2, 14, "call"), ("SPY", 2, 14, "call")]
+    assert (await rows_by_symbol(db))["IWM"].status == "watch"            # the shadow never reaches entry_signals
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_logs_again_and_a_restart_does_not(db):
+    provider = FakeProvider({"IWM": pushing_session(), "SPY": pushing_session()}, chain=[call(7, 0.55, 2.99, 3.01)])
+    await SignalMonitor(provider, now=lambda: NOW).run(db)
+    restarted = await SignalMonitor(provider, now=lambda: NOW + timedelta(minutes=2)).run(db)
+    assert restarted.logged == 0                                          # reloaded this session's last rows
+
+    tomorrow = NOW + timedelta(days=1)
+    result = await SignalMonitor(provider, now=lambda: tomorrow).run(db)
+    fresh = [e for e in await events(db) if e.session_date == date(2026, 11, 25)]
+    assert result.logged == 4 and len(fresh) == 4 and all(e.prev_status is None for e in fresh)
+    assert all(e.status == "no_data" for e in fresh)                      # yesterday's bars are not today's
+
+
+@pytest.mark.asyncio
+async def test_a_failed_history_write_never_stops_the_live_rows(db):
+    async with _engine.begin() as conn:
+        await conn.execute(text("DROP TABLE entry_signal_events"))
+    provider = FakeProvider({"IWM": pushing_session(), "SPY": pushing_session()}, chain=[call(7, 0.55, 2.99, 3.01)])
+    result = await SignalMonitor(provider, now=lambda: NOW).run(db)
+    assert result.status == "ok" and result.signals == 2 and result.logged == 0
+    assert "entry_signal_events" in result.history_error
+    assert {r.status for r in (await rows_by_symbol(db)).values()} == {"signal"}
+
+
+@pytest.mark.asyncio
+async def test_switches_and_a_failed_baseline_read(db, monkeypatch):
+    provider = FakeProvider({"IWM": pushing_session(), "SPY": pushing_session()}, chain=[call(7, 0.55, 2.99, 3.01)],
+                            five_minute={"IWM": RuntimeError("503"), "SPY": RuntimeError("503")})
+    clock = {"now": NOW}
+    monitor = SignalMonitor(provider, now=lambda: clock["now"])
+    await monitor.run(db)
+    rows = by_key(await events(db))
+    assert rows[("IWM", "live")].status == "signal"                       # the live side never needs the baseline
+    shadow = rows[("IWM", "slot20")]
+    assert shadow.status == "watch" and shadow.gate_volume is None and shadow.message.endswith("not read")
+    clock["now"] = NOW + timedelta(minutes=5)
+    await monitor.run(db)
+    assert sum(1 for c in provider.bar_calls if c[1] == "5m") == 2        # not again within 15 minutes
+    clock["now"] = NOW + timedelta(minutes=16)
+    await monitor.run(db)
+    assert sum(1 for c in provider.bar_calls if c[1] == "5m") == 4
+
+    monkeypatch.setattr(settings, "signal_monitor_shadow_enabled", False)
+    quiet = FakeProvider({"IWM": pushing_session(), "SPY": pushing_session()}, chain=[call(7, 0.55, 2.99, 3.01)])
+    await SignalMonitor(quiet, now=lambda: NOW + timedelta(days=1)).run(db)
+    assert {e.variant for e in await events(db) if e.session_date == date(2026, 11, 25)} == {"live"}
+    assert not [c for c in quiet.bar_calls if c[1] == "5m"]
+
+    monkeypatch.setattr(settings, "signal_monitor_history_enabled", False)
+    before = len(await events(db))
+    assert (await SignalMonitor(quiet, now=lambda: NOW + timedelta(days=2)).run(db)).logged == 0
+    assert len(await events(db)) == before
+
+
+@pytest.mark.asyncio
+async def test_get_signal_history_serves_only_the_callers_rows(db, monkeypatch):
+    provider = FakeProvider({"IWM": pushing_session(), "SPY": pushing_session(push=0.05, push_volume=100)},
+                            chain=[call(7, 0.55, 2.99, 3.01)],
+                            five_minute={"IWM": prior_sessions(3000), "SPY": prior_sessions(3000)})
+    await SignalMonitor(provider, now=lambda: NOW).run(db)
+    provider.minute_bars["SPY"] = pushing_session()
+    await SignalMonitor(provider, now=lambda: NOW + timedelta(minutes=2)).run(db)
+    db.add(User(id=OTHER, username="b", email="b@example.com", role="user", is_active=True))
+    db.add(EntrySignalEvent(user_id=OTHER, symbol="TSLA", variant="live", session_date=date(2026, 11, 24),
+                            evaluated_at=NOW.replace(tzinfo=None), status="signal"))
+    await db.commit()
+
+    @asynccontextmanager
+    async def session():
+        async with _sessions() as s:
+            yield s
+
+    async def no_obs(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(mcp_routes, "async_session", session)
+    monkeypatch.setattr(mcp_routes, "mcp_tool_observability", no_obs)
+    monkeypatch.setattr(mcp_routes, "_get_mcp_user_id", lambda: USER)
+
+    out = await mcp_routes.get_signal_history()
+    assert out["source"] == "entry_signal_events" and out["truncated"] is False
+    assert "TSLA" not in {r["symbol"] for r in out["rows"]}
+    assert [r["evaluated_at"][:19] for r in out["rows"]] == sorted(r["evaluated_at"][:19] for r in out["rows"])
+    first = out["rows"][0]
+    assert list(first) == out["columns"]
+    assert first["evaluated_at"].startswith("2026-11-24T09:10:10") and first["session_date"] == "2026-11-24"
+    assert first["push_bar_at"].startswith("2026-11-24T09:05:00")                  # Central display zone
+    assert first["rules"]["volume_baseline"] in ("today", "slot") and first["rules"]["push_min_pct_atr"] == 10.0
+
+    spy = await mcp_routes.get_signal_history(symbols="spy", variant="live")
+    assert [(r["prev_status"], r["status"]) for r in spy["rows"]] == [(None, "watch"), ("watch", "signal")]
+    signals = await mcp_routes.get_signal_history(status="signal", variant="slot20")
+    assert signals["rows"] == []                                                    # 0.5 of the usual slot
+    assert (await mcp_routes.get_signal_history(start_date="2026-11-25"))["count"] == 0
+    capped = await mcp_routes.get_signal_history(limit=2)
+    assert capped["count"] == 2 and capped["truncated"] is True
+
+    assert (await mcp_routes.get_signal_history(start_date="11/24/2026"))["error_code"] == "BAD_DATE"
+    assert (await mcp_routes.get_signal_history(variant="week"))["error_code"] == "BAD_VARIANT"
+    monkeypatch.setattr(mcp_routes, "_get_mcp_user_id", lambda: None)
+    assert (await mcp_routes.get_signal_history())["error_code"] == "UNAUTHENTICATED"

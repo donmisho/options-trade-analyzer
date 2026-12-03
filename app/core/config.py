@@ -82,6 +82,13 @@ class Settings(BaseSettings):
     signal_monitor_symbols: str = ""
     # Schwab calls in flight at once during a run.
     signal_monitor_concurrency: int = 4
+    # Log every status change to entry_signal_events (OTA-862). Written after the live rows,
+    # in its own transaction, so a failure here never stops entry_signals or get_signals.
+    signal_monitor_history_enabled: bool = True
+    # Judge a shadow variant with the time-of-day volume baseline (same 5m slot over the prior
+    # 20 sessions) and log its changes beside the live ones. One extra 5m read per symbol per
+    # day, plus a chain read only while the shadow passes and the live gates do not.
+    signal_monitor_shadow_enabled: bool = True
 
     # --- SSL for local HTTPS (Schwab OAuth requires it) ---
     ssl_certfile: Optional[str] = None

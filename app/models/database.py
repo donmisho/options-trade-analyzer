@@ -1204,3 +1204,63 @@ class EntrySignal(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "symbol", name="uq_entry_signals_user_symbol"),
     )
+
+
+class EntrySignalEvent(Base):
+    """
+    One status change of the entry signal monitor (OTA-862), appended, never
+    rewritten. A row is written when a symbol's status or direction changes, and
+    at the first evaluation of each New York session, for each variant: 'live'
+    (the gates entry_signals serves) and 'slot20' (the shadow that judges volume
+    against the same 5-minute slot over the prior 20 sessions; logged only).
+    """
+    __tablename__ = "entry_signal_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False)
+    symbol = Column(String(20), nullable=False)
+    variant = Column(String(10), nullable=False)      # live | slot20
+    session_date = Column(Date, nullable=False)       # New York date of the session
+    evaluated_at = Column(DateTime, nullable=False)   # UTC, the run that saw the change
+    status = Column(String(20), nullable=False)       # signal | no_contract | watch | idle | no_data | error
+    direction = Column(String(4), nullable=True)      # call | put
+    prev_status = Column(String(20), nullable=True)   # null on the session's first row
+    prev_direction = Column(String(4), nullable=True)
+    message = Column(String(400), nullable=True)
+    last_bar_at = Column(DateTime, nullable=True)     # UTC start of the newest 1-minute bar read
+    push_bar_at = Column(DateTime, nullable=True)     # UTC start of the 5-minute bar judged
+    price = Column(Float, nullable=True)
+    vwap = Column(Float, nullable=True)
+    trend_15m = Column(String(5), nullable=True)
+    push = Column(Float, nullable=True)
+    push_pct_atr = Column(Float, nullable=True)
+    push_strong = Column(Boolean, nullable=True)
+    volume_ratio = Column(Float, nullable=True)       # the ratio this variant's volume gate used
+    volume_ratio_today = Column(Float, nullable=True) # against today's earlier 5-minute bars
+    volume_ratio_slot = Column(Float, nullable=True)  # against the same slot over prior sessions
+    atr = Column(Float, nullable=True)
+    prev_close = Column(Float, nullable=True)
+    net_change = Column(Float, nullable=True)
+    atr_used_pct = Column(Float, nullable=True)
+    range_used_pct = Column(Float, nullable=True)
+    gate_trend = Column(Boolean, nullable=True)
+    gate_push = Column(Boolean, nullable=True)
+    gate_volume = Column(Boolean, nullable=True)
+    gate_room = Column(Boolean, nullable=True)
+    gate_contract = Column(Boolean, nullable=True)
+    option_symbol = Column(String(30), nullable=True)
+    put_call = Column(String(4), nullable=True)
+    expiration = Column(String(10), nullable=True)    # YYYY-MM-DD
+    dte = Column(Integer, nullable=True)
+    strike = Column(Float, nullable=True)
+    delta = Column(Float, nullable=True)
+    option_bid = Column(Float, nullable=True)
+    option_ask = Column(Float, nullable=True)
+    option_mid = Column(Float, nullable=True)
+    spread_pct = Column(Float, nullable=True)
+    rules_json = Column(Text, nullable=True)          # the thresholds in force, with the volume baseline
+
+    __table_args__ = (
+        Index("ix_entry_signal_events_user_session", "user_id", "session_date"),
+        Index("ix_entry_signal_events_user_symbol_time", "user_id", "symbol", "evaluated_at"),
+    )
