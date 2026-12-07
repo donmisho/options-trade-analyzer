@@ -9,11 +9,11 @@ Always user-scoped.
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.database import BrokerAccount, BrokerOrder, BrokerSyncRun
+from app.models.database import BrokerAccount, BrokerOrder, BrokerSyncRun, BrokerTransaction
 from app.services.broker_activity import zone
 
 # Schwab order statuses that mean the order has not finished: resting, queued, or waiting
@@ -26,11 +26,18 @@ WORKING_STATUSES = (
     "QUEUED", "NEW",
 )
 STOP_TYPES = ("STOP", "STOP_LIMIT", "TRAILING_STOP", "TRAILING_STOP_LIMIT")
+# A closing order that rests at a price: LIMIT for one leg, and for a spread the net price
+# types (a credit spread is bought back at a NET_DEBIT, a debit spread sold at a NET_CREDIT).
+TARGET_TYPES = ("LIMIT", "NET_DEBIT", "NET_CREDIT", "NET_ZERO")
 
-# The poller re-reads orders entered up to this long before its window (ORDER_OVERLAP in
-# app/agents/account_activity_sync.py). An order entered earlier is no longer re-read, so
-# its stored status cannot be trusted and it is left out.
+# The poller re-reads each account's orders from this long before that account's
+# transaction window (ORDER_OVERLAP in app/agents/account_activity_sync.py), and the window
+# opens TRANSACTION_OVERLAP before the account's newest stored fill, or FIRST_RUN_DAYS back
+# when it has none. An order entered earlier is no longer re-read, so its stored status
+# cannot be trusted and it is left out. The three values mirror the poller's.
 REPOLL_WINDOW = timedelta(days=7)
+TRANSACTION_OVERLAP = timedelta(days=3)
+FIRST_RUN_DAYS = 59
 
 ORDER_COLUMNS = [
     "order_id", "parent_order_id", "account", "role", "status", "status_description", "order_type",
@@ -59,7 +66,7 @@ def order_role(order) -> str:
     if effect == "CLOSING":
         if kind in STOP_TYPES:
             return "stop"
-        if kind == "LIMIT":
+        if kind in TARGET_TYPES:
             return "target"
     if effect == "OPENING":
         return "entry"
@@ -102,6 +109,27 @@ def order_row(order, account_label: str, display_tz: str = "America/Chicago") ->
     }
 
 
+async def _order_cutoffs(db: AsyncSession, user_id: str, last: BrokerSyncRun) -> dict:
+    """
+    For each account, the entered time before which the last good run did not re-read
+    orders. The run's own window_start is the earliest of its accounts', so it is too
+    early for an account that traded more recently. Each account's window is rebuilt as
+    the poller built it: from the newest fill stored before that run (a run stamps its
+    fills' captured_at with its own start time).
+    """
+    newest = dict((await db.execute(
+        select(BrokerTransaction.account_id, func.max(BrokerTransaction.time))
+        .where(BrokerTransaction.user_id == user_id, BrokerTransaction.captured_at < last.started_at)
+        .group_by(BrokerTransaction.account_id)
+    )).all())
+    accounts = (await db.execute(select(BrokerAccount.id).where(BrokerAccount.user_id == user_id))).scalars().all()
+    first_run = last.started_at - timedelta(days=FIRST_RUN_DAYS)
+    return {
+        account_id: (newest[account_id] - TRANSACTION_OVERLAP if newest.get(account_id) else first_run) - REPOLL_WINDOW
+        for account_id in accounts
+    }
+
+
 async def list_working_order_rows(
     db: AsyncSession,
     user_id: str,
@@ -127,9 +155,10 @@ async def list_working_order_rows(
         query = query.where(BrokerOrder.underlying_symbol.in_(symbols))
     if account:
         query = query.where(BrokerAccount.label == account)
-    cutoff = (last.window_start - REPOLL_WINDOW) if last is not None and last.window_start is not None else None
+    cutoffs = await _order_cutoffs(db, user_id, last) if last is not None else {}
     rows, unconfirmed = [], 0
     for order, acct in (await db.execute(query)).all():
+        cutoff = cutoffs.get(acct.id)
         # Entered before the poller's order window: its status is whatever it was when last read.
         if cutoff is not None and order.entered_time is not None and order.entered_time < cutoff:
             unconfirmed += 1
