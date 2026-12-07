@@ -60,10 +60,12 @@ Swagger at `https://127.0.0.1:8000/docs` is the simpler way to call the three ro
 
 The MCP tool `get_trade_fills(start_date?, end_date?, account?, limit?)` returns `{columns, rows, count, as_of, display_tz, source}` with the rows in the statement's Trades-sheet columns plus `atr_used`, `atr14`, `underlying_net_change`, `option_bid`, `option_ask`, `spread`, `spread_pct_mid`, `context_kind`, `context_captured_at` and `context_lag_seconds`. With the `ota-market-data` server added as a connector in claude.ai, the dashboard's dataset becomes a live query on that connector calling this tool, and every open of the dashboard reads the latest fills under the viewer's own login.
 
+The MCP tool `get_working_orders(symbols?, account?, role?, limit?)` reads `broker_orders` through `app/services/working_orders.py` and returns the orders that have not finished (`WORKING`, `AWAITING_STOP_CONDITION`, `AWAITING_PARENT_ORDER`, `QUEUED` and the like), newest first: `{columns, rows, count, truncated, unconfirmed_older_orders, synced_at, sync_age_seconds, as_of, display_tz, source}`. Each row carries `role` (`stop`, `target`, `entry` or `other`), `stop_price`, `price`, the trailing-stop fields, quantities, the contract and the account label. It makes no Schwab call, so a row is as fresh as the poller's last good run (`synced_at`); an order placed, moved or cancelled since then is not reflected. Orders entered before the poller's 7-day order window are no longer re-read, so they are counted in `unconfirmed_older_orders` and left out. Read-only: nothing places, changes or cancels an order.
+
 ## Tests
 
 ```powershell
-pytest tests\agents\test_account_activity.py -q
+pytest tests\agents\test_account_activity.py tests\services\test_working_orders.py -q
 ```
 
 Normalization, bracket flattening, ATR and context math, market-hours gating, and the sync against SQLite with a fake provider (first run, idempotent second run with an order state change, stand-down outside market hours, daily context for old fills, missing owner user, user-scoped fill rows).
