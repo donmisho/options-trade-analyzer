@@ -11,7 +11,7 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.agents.account_activity_sync import AccountActivitySync, account_labels, resolve_owner_user_id
+from app.agents.account_activity_sync import AccountActivitySync, account_labels, fit_columns, resolve_owner_user_id
 from app.models.database import (
     Base, BrokerAccount, BrokerFillContext, BrokerOrder, BrokerSyncRun, BrokerTransaction, User,
 )
@@ -318,6 +318,70 @@ async def test_second_run_adds_nothing_and_updates_order_state():
         # the window starts 3 days before the latest stored fill, not 59 days back
         window = [c for c in provider.calls if isinstance(c, tuple) and c[0] == "transactions"][-2]
         assert window[2] == datetime(2026, 10, 23, 15, 2, 10, tzinfo=timezone.utc) - timedelta(days=3)
+
+
+def etf_share_buy(activity_id=1010, when="2026-10-23T15:04:00+0000"):
+    """An ETF share trade: the Trader API calls the asset type COLLECTIVE_INVESTMENT (21 characters)."""
+    etf = {"assetType": "COLLECTIVE_INVESTMENT", "status": "ACTIVE", "symbol": "QQQ", "description": "INVESCO QQQ TR", "instrumentId": 9, "type": "EXCHANGE_TRADED_FUND"}
+    return {
+        "activityId": activity_id, "time": when, "type": "TRADE", "status": "VALID", "subAccount": "MARGIN",
+        "tradeDate": when, "positionId": 900, "orderId": 5900, "netAmount": -50000.0, "activityType": "EXECUTION",
+        "transferItems": [{"instrument": etf, "amount": 100, "cost": -50000.0, "price": 500.0, "positionEffect": "OPENING"}],
+    }
+
+
+def test_fit_columns_clips_strings_to_their_column():
+    values = fit_columns(BrokerTransaction, {"asset_type": "COLLECTIVE_INVESTMENT", "status": "VALID", "strike_price": 580.0, "side": None})
+    assert values == {"asset_type": "COLLECTIVE_INVESTMEN", "status": "VALID", "strike_price": 580.0, "side": None}
+    assert len(values["asset_type"]) == BrokerTransaction.__table__.c.asset_type.type.length
+
+
+@pytest.mark.asyncio
+async def test_an_etf_share_trade_does_not_stop_the_option_fills():
+    provider = FakeProvider()
+    provider.transactions.append(etf_share_buy())
+    sync = AccountActivitySync(provider, now=lambda: NOW)
+    async with _sessions() as db:
+        result = await sync.run(db)
+        assert result.status == "ok", result.message
+        assert result.transactions_new == 3 and result.transactions_skipped == 0 and result.message is None
+        txns = {t.activity_id: t for t in (await db.execute(select(BrokerTransaction))).scalars().all()}
+        assert set(txns) == {1001, 1002, 1010}
+        assert txns[1010].asset_type == "COLLECTIVE_INVESTMEN"
+        assert "COLLECTIVE_INVESTMENT" in txns[1010].raw_json  # the full value is kept
+        assert txns[1010].structure == "Equity" and result.contexts_captured == 2  # shares get no fill context
+
+
+@pytest.mark.asyncio
+async def test_a_row_the_database_refuses_is_skipped_and_retried(monkeypatch):
+    from app.agents import account_activity_sync as module
+    real, broken = module.normalize_transaction, {"on": True}
+
+    def sometimes_bad(raw):
+        values = real(raw)
+        if broken["on"] and values["activity_id"] == 1002:
+            values["transaction_type"] = None  # NOT NULL: the insert of this row fails
+        return values
+
+    monkeypatch.setattr(module, "normalize_transaction", sometimes_bad)
+    provider = FakeProvider()
+    provider.transactions.append(single_buy(activity_id=1003, order_id=5002, when="2026-10-23T15:05:00+0000"))
+    sync = AccountActivitySync(provider, now=lambda: NOW)
+    async with _sessions() as db:
+        result = await sync.run(db)
+        assert result.status == "ok"
+        assert result.transactions_new == 2 and result.transactions_skipped == 1
+        assert result.message.startswith("1 transaction(s) could not be stored") and "activity 1002" in result.message
+        assert sorted(t.activity_id for t in (await db.execute(select(BrokerTransaction))).scalars().all()) == [1001, 1003]
+        run = (await db.execute(select(BrokerSyncRun))).scalars().one()
+        assert run.status == "ok" and run.transactions_new == 2 and "activity 1002" in run.message
+
+    broken["on"] = False
+    later = NOW + timedelta(minutes=15)
+    async with _sessions() as db:
+        result = await AccountActivitySync(provider, now=lambda: later).run(db)
+        assert result.status == "ok" and result.transactions_new == 1 and result.message is None
+        assert sorted(t.activity_id for t in (await db.execute(select(BrokerTransaction))).scalars().all()) == [1001, 1002, 1003]
 
 
 @pytest.mark.asyncio
