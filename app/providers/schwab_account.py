@@ -148,6 +148,20 @@ class SchwabAccountActivity(AccountActivityProvider):
         candles = data.get("candles", []) if isinstance(data, dict) else []
         return [c for c in candles if all(k in c for k in ("open", "high", "low", "close"))]
 
+    async def get_minute_candles(self, symbol: str, start: datetime, end: datetime) -> list[dict]:
+        """
+        One-minute candles in [start, end], oldest first (OTA-865). Extended hours are
+        included: a fill stamped before the open or after the close still has a bar.
+        """
+        data = await self._get("/marketdata/v1/pricehistory", {
+            "symbol": symbol.upper(), "periodType": "day", "frequencyType": "minute", "frequency": "1",
+            "startDate": str(int(start.timestamp() * 1000)), "endDate": str(int(end.timestamp() * 1000)),
+            "needExtendedHoursData": "true",
+        })
+        candles = data.get("candles", []) if isinstance(data, dict) else []
+        rows = [c for c in candles if c.get("datetime") is not None and c.get("close") is not None]
+        return sorted(rows, key=lambda c: int(c["datetime"]))
+
     async def health_check(self) -> bool:
         try:
             return bool(await self.get_account_numbers())

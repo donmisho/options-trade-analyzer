@@ -474,6 +474,43 @@ def daily_context_from_candles(candles: list, trade_date: date) -> tuple[dict, O
     return quote, atr, as_of
 
 
+MINUTE_BAR_REACH = timedelta(minutes=5)   # the bar read for a fill starts at most this long before it
+
+
+def minute_context_from_candles(
+    minute_candles: list, daily_candles: list, fill_time: datetime,
+) -> Optional[tuple[dict, Optional[float], Optional[date]]]:
+    """
+    For a fill whose context is captured late (OTA-865): the one-minute bar the fill
+    falls in stands in for the quote, so the net change is the underlying's at the
+    fill and not at the capture. Its close is the last price; the previous close and
+    the ATR come from the daily candles before the fill's market day. Returns
+    (underlying_quote_like, atr, atr_as_of), or None when no bar starts within
+    MINUTE_BAR_REACH before the fill (a halt, or history that does not reach it).
+    """
+    if fill_time.tzinfo is None:
+        fill_time = fill_time.replace(tzinfo=timezone.utc)
+    fill_ms = int(fill_time.timestamp() * 1000)
+    bar = None
+    for candle in minute_candles:
+        try:
+            start = int(candle.get("datetime"))
+        except (TypeError, ValueError):
+            continue
+        if start <= fill_ms and to_float(candle.get("close")) is not None and (bar is None or start > int(bar["datetime"])):
+            bar = candle
+    if bar is None or fill_ms - int(bar["datetime"]) > MINUTE_BAR_REACH.total_seconds() * 1000:
+        return None
+    market_day = fill_time.astimezone(zone(MARKET_TZ)).date()
+    rows = sorted(((candle_date(c), c) for c in daily_candles if candle_date(c)), key=lambda r: r[0])
+    prev = [c for d, c in rows if d < market_day]
+    quote = {"lastPrice": to_float(bar.get("close")), "barTime": int(bar["datetime"])}
+    if prev:
+        quote["closePrice"] = to_float(prev[-1].get("close"))
+    atr, as_of = wilder_atr(daily_candles, before=market_day)
+    return quote, atr, as_of
+
+
 # ---------------------------------------------------------------------------
 # Market hours and windows
 # ---------------------------------------------------------------------------

@@ -36,8 +36,8 @@ from app.models.database import (
 from app.agents.schwab_expiry_alert import is_auth_error, notify_auth_error
 from app.providers.base import AccountActivityProvider
 from app.services.broker_activity import (
-    daily_context_from_candles, fill_context_values, in_market_hours, normalize_order,
-    normalize_transaction, quote_block, wilder_atr,
+    daily_context_from_candles, fill_context_values, in_market_hours, minute_context_from_candles,
+    normalize_order, normalize_transaction, quote_block, wilder_atr,
 )
 from app.services.symbol_cache import to_api_symbol_cached
 
@@ -46,7 +46,14 @@ logger = logging.getLogger(__name__)
 FIRST_RUN_DAYS = 59          # the Trader API refuses a transactions start older than 60 days
 TRANSACTION_OVERLAP = timedelta(days=3)
 ORDER_OVERLAP = timedelta(days=7)
-LIVE_CONTEXT_WINDOW = timedelta(hours=6)   # a fill older than this gets a daily context, not a live quote
+# OTA-865: a quote read long after the fill says nothing about the fill. Up to
+# LIVE_CONTEXT_WINDOW old, a fill gets the quotes at the poll ("live"). Older, up to
+# MINUTE_CONTEXT_WINDOW, it gets the underlying's one-minute bar at the fill ("minute",
+# no option quote). Older still, or with no bar, the day's candle ("daily").
+LIVE_CONTEXT_WINDOW = timedelta(minutes=30)   # two polls: one missed run still reads live
+MINUTE_CONTEXT_WINDOW = timedelta(days=5)
+MINUTE_RETRY_WINDOW = timedelta(days=1)       # a failed bar read defers the context this long, then the day's candle stands in
+SESSION_OPEN_UTC, SESSION_CLOSE_UTC = 13, 22   # hours that cover the regular session in either DST state
 
 
 @dataclass
@@ -365,13 +372,18 @@ class AccountActivitySync:
         return count
 
     async def _capture_contexts(self, db: AsyncSession, user_id: str, transactions: list[BrokerTransaction], now: datetime) -> int:
-        """Quotes and ATR for every option fill still without a context; daily candles stand in for fills older than the live window."""
+        """
+        Quotes and ATR for every option fill still without a context. A fill older than
+        the live window gets the underlying's one-minute bar at the fill instead of a
+        quote read too late, and the day's candle when there is no bar.
+        """
         fills = [t for t in transactions if t.asset_type in ("OPTION", "MULTI") and t.underlying_symbol]
         if not fills:
             return 0
         live = [t for t in fills if now - _aware(t.time) <= LIVE_CONTEXT_WINDOW]
-        daily = [t for t in fills if t not in live]
+        late = [t for t in fills if t not in live]
         candles: dict[str, list] = {}
+        minutes: dict[tuple, list] = {}
 
         async def candles_for(underlying: str) -> list:
             api_symbol = to_api_symbol_cached(underlying, "schwab")
@@ -382,6 +394,20 @@ class AccountActivitySync:
                     logger.warning(f"AccountActivitySync: candles failed for {api_symbol}: {e}")
                     candles[api_symbol] = []
             return candles[api_symbol]
+
+        async def minute_bars_for(underlying: str, moment: datetime) -> Optional[list]:
+            """The fill day's one-minute bars, read once per underlying and day; None when the read failed."""
+            api_symbol = to_api_symbol_cached(underlying, "schwab")
+            key = (api_symbol, moment.date())
+            if key not in minutes:
+                day = moment.replace(minute=0, second=0, microsecond=0)
+                try:
+                    minutes[key] = await self._provider.get_minute_candles(
+                        api_symbol, day.replace(hour=SESSION_OPEN_UTC), day.replace(hour=SESSION_CLOSE_UTC))
+                except Exception as e:
+                    logger.warning(f"AccountActivitySync: minute bars failed for {api_symbol} {moment.date()}: {e}")
+                    minutes[key] = None
+            return minutes[key]
 
         count = 0
         if live:
@@ -403,12 +429,21 @@ class AccountActivitySync:
                     values["captured_at"] = _naive_utc(now)
                     db.add(BrokerFillContext(user_id=user_id, transaction_id=txn.id, **values))
                     count += 1
-        for txn in daily:
+        for txn in late:
             series = await candles_for(txn.underlying_symbol)
             if not series:
                 continue
-            quote, atr, as_of = daily_context_from_candles(series, txn.trade_date)
-            values = fill_context_values(_aware(txn.time), now, txn.underlying_symbol, txn.option_symbol, quote, {}, atr, as_of, kind="daily")
+            at_fill, kind = None, "daily"
+            if now - _aware(txn.time) <= MINUTE_CONTEXT_WINDOW:
+                bars = await minute_bars_for(txn.underlying_symbol, _aware(txn.time))
+                if bars is None and now - _aware(txn.time) <= MINUTE_RETRY_WINDOW:
+                    continue   # a failed read, not a missing bar: the next run tries again
+                at_fill = minute_context_from_candles(bars, series, _aware(txn.time)) if bars else None
+            if at_fill is not None:
+                (quote, atr, as_of), kind = at_fill, "minute"
+            else:
+                quote, atr, as_of = daily_context_from_candles(series, txn.trade_date)
+            values = fill_context_values(_aware(txn.time), now, txn.underlying_symbol, txn.option_symbol, quote, {}, atr, as_of, kind=kind)
             values["captured_at"] = _naive_utc(now)
             db.add(BrokerFillContext(user_id=user_id, transaction_id=txn.id, **values))
             count += 1
