@@ -376,12 +376,44 @@ async def test_a_row_the_database_refuses_is_skipped_and_retried(monkeypatch):
         run = (await db.execute(select(BrokerSyncRun))).scalars().one()
         assert run.status == "ok" and run.transactions_new == 2 and "activity 1002" in run.message
 
+        # the rows written before and after the refused one are whole, and each has its context
+        assert result.contexts_captured == 2
+        assert len((await db.execute(select(BrokerFillContext))).scalars().all()) == 2
+        assert (await db.execute(select(BrokerAccount.last_synced_at))).scalars().first() is not None
+
     broken["on"] = False
     later = NOW + timedelta(minutes=15)
     async with _sessions() as db:
         result = await AccountActivitySync(provider, now=lambda: later).run(db)
         assert result.status == "ok" and result.transactions_new == 1 and result.message is None
         assert sorted(t.activity_id for t in (await db.execute(select(BrokerTransaction))).scalars().all()) == [1001, 1002, 1003]
+
+
+@pytest.mark.asyncio
+async def test_a_fill_left_without_context_gets_one_on_the_next_run():
+    provider = FakeProvider()
+    real_quotes, down = provider.get_quotes, {"on": True}
+
+    async def quotes(symbols):
+        if down["on"]:
+            raise RuntimeError("quotes unavailable")
+        return await real_quotes(symbols)
+
+    provider.get_quotes = quotes
+    async with _sessions() as db:
+        result = await AccountActivitySync(provider, now=lambda: NOW).run(db)
+        assert result.status == "ok" and result.transactions_new == 2 and result.contexts_captured == 0
+
+    down["on"] = False
+    later = NOW + timedelta(minutes=15)
+    async with _sessions() as db:
+        result = await AccountActivitySync(provider, now=lambda: later).run(db)
+        assert result.status == "ok" and result.transactions_new == 0 and result.contexts_captured == 2
+        contexts = (await db.execute(select(BrokerFillContext))).scalars().all()
+        assert len(contexts) == 2 and all(c.kind == "live" for c in contexts)
+    async with _sessions() as db:
+        result = await AccountActivitySync(provider, now=lambda: later + timedelta(minutes=15)).run(db)
+        assert result.contexts_captured == 0  # nothing is captured twice
 
 
 @pytest.mark.asyncio
