@@ -511,6 +511,42 @@ async def test_a_late_fill_without_minute_bars_falls_back_to_the_days_candle():
 
 
 @pytest.mark.asyncio
+async def test_a_failed_minute_read_defers_the_context_to_the_next_run():
+    """A bar read that raises is not a missing bar: the fill waits a run instead of taking the day's candle for good."""
+    provider = FakeProvider()
+
+    async def broken(symbol, start, end):
+        raise RuntimeError("pricehistory 502")
+    working = provider.get_minute_candles
+    provider.get_minute_candles = broken
+    async with _sessions() as db:
+        first = await AccountActivitySync(provider, now=lambda: NOW).run(db)
+        assert first.status == "ok" and first.contexts_captured == 1   # the fresh fill only
+        provider.get_minute_candles = working
+        provider.minute_bars = minute_bars(datetime(2026, 10, 23, 14, 29, tzinfo=timezone.utc), [137.0, 137.2, 137.5])
+        second = await AccountActivitySync(provider, now=lambda: NOW + timedelta(minutes=15)).run(db)
+        assert second.contexts_captured == 1
+        txns = (await db.execute(select(BrokerTransaction).order_by(BrokerTransaction.time))).scalars().all()
+        contexts = {c.transaction_id: c for c in (await db.execute(select(BrokerFillContext))).scalars().all()}
+        assert contexts[txns[0].id].kind == "minute" and float(contexts[txns[0].id].underlying_last) == 137.5
+
+
+@pytest.mark.asyncio
+async def test_a_minute_read_that_keeps_failing_gives_way_to_the_days_candle(monkeypatch):
+    monkeypatch.setattr("app.agents.account_activity_sync.MINUTE_RETRY_WINDOW", timedelta(minutes=10))
+    provider = FakeProvider()
+
+    async def broken(symbol, start, end):
+        raise RuntimeError("pricehistory 502")
+    provider.get_minute_candles = broken
+    async with _sessions() as db:
+        await AccountActivitySync(provider, now=lambda: NOW).run(db)
+        txns = (await db.execute(select(BrokerTransaction).order_by(BrokerTransaction.time))).scalars().all()
+        contexts = {c.transaction_id: c for c in (await db.execute(select(BrokerFillContext))).scalars().all()}
+        assert contexts[txns[0].id].kind == "daily"
+
+
+@pytest.mark.asyncio
 async def test_no_owner_user_records_an_error_run():
     async with _sessions() as db:
         db.add(User(id="user-two", username="two", email="two@example.com", role="admin", is_active=True))

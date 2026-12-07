@@ -52,6 +52,7 @@ ORDER_OVERLAP = timedelta(days=7)
 # no option quote). Older still, or with no bar, the day's candle ("daily").
 LIVE_CONTEXT_WINDOW = timedelta(minutes=30)   # two polls: one missed run still reads live
 MINUTE_CONTEXT_WINDOW = timedelta(days=5)
+MINUTE_RETRY_WINDOW = timedelta(days=1)       # a failed bar read defers the context this long, then the day's candle stands in
 SESSION_OPEN_UTC, SESSION_CLOSE_UTC = 13, 22   # hours that cover the regular session in either DST state
 
 
@@ -394,8 +395,8 @@ class AccountActivitySync:
                     candles[api_symbol] = []
             return candles[api_symbol]
 
-        async def minute_bars_for(underlying: str, moment: datetime) -> list:
-            """The fill day's one-minute bars, read once per underlying and day."""
+        async def minute_bars_for(underlying: str, moment: datetime) -> Optional[list]:
+            """The fill day's one-minute bars, read once per underlying and day; None when the read failed."""
             api_symbol = to_api_symbol_cached(underlying, "schwab")
             key = (api_symbol, moment.date())
             if key not in minutes:
@@ -405,7 +406,7 @@ class AccountActivitySync:
                         api_symbol, day.replace(hour=SESSION_OPEN_UTC), day.replace(hour=SESSION_CLOSE_UTC))
                 except Exception as e:
                     logger.warning(f"AccountActivitySync: minute bars failed for {api_symbol} {moment.date()}: {e}")
-                    minutes[key] = []
+                    minutes[key] = None
             return minutes[key]
 
         count = 0
@@ -435,6 +436,8 @@ class AccountActivitySync:
             at_fill, kind = None, "daily"
             if now - _aware(txn.time) <= MINUTE_CONTEXT_WINDOW:
                 bars = await minute_bars_for(txn.underlying_symbol, _aware(txn.time))
+                if bars is None and now - _aware(txn.time) <= MINUTE_RETRY_WINDOW:
+                    continue   # a failed read, not a missing bar: the next run tries again
                 at_fill = minute_context_from_candles(bars, series, _aware(txn.time)) if bars else None
             if at_fill is not None:
                 (quote, atr, as_of), kind = at_fill, "minute"
