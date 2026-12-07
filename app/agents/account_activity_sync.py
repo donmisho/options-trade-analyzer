@@ -11,7 +11,8 @@ broker_* tables:
      new activityIds only
   3. Orders entered in the same window (7-day overlap, so a stop that fired
      or a target that was cancelled updates in place) → broker_orders, upsert
-  4. Fill context for new option fills → broker_fill_context: quotes for the
+  4. Fill context for new option fills, and for stored fills of the last 3
+     days still without one → broker_fill_context: quotes for the
      underlying and the option at this poll, ATR14 from the daily candles
      before the trade date. Fills older than the live window (a backfill) get
      a daily context from the day's own candle instead, marked kind="daily".
@@ -181,7 +182,10 @@ class AccountActivitySync:
                 await db.commit()
             run.window_start = _naive_utc(window_start)
             run.window_end = _naive_utc(now)
-            result.contexts_captured = await self._capture_contexts(db, user_id, new_transactions, now)
+            # The run's new fills, plus stored fills still waiting for a context.
+            new_ids = {t.id for t in new_transactions}
+            waiting = [t for t in await self._without_context(db, user_id, now) if t.id not in new_ids]
+            result.contexts_captured = await self._capture_contexts(db, user_id, new_transactions + waiting, now)
             note = None
             if refused:
                 note = (f"{len(refused)} transaction(s) could not be stored and will be tried again next run: "
@@ -276,22 +280,46 @@ class AccountActivitySync:
             fit_columns(BrokerTransaction, values)
             txn = BrokerTransaction(user_id=user_id, account_id=account.id, provider="schwab",
                                     captured_at=_naive_utc(now), **values)
-            # Each row is written under its own savepoint, so a row the database
-            # refuses is left out and logged instead of taking every other fill
-            # of the run down with it. It is not marked known: the next run tries it again.
+            # Each row is committed on its own, so a row the database refuses is
+            # left out and logged instead of taking every other fill of the run
+            # down with it. It is not marked known: the next run tries it again.
+            # A commit per row and not a savepoint: SQL Server answers some errors
+            # by rolling back the whole transaction, savepoint or not, which would
+            # drop the rows written before the failure while the run counted them.
+            db.add(txn)
             try:
-                async with db.begin_nested():
-                    db.add(txn)
-                    await db.flush()
+                await db.commit()
             except Exception as e:
                 reason = str(getattr(e, "orig", None) or e).splitlines()[0][:200]
                 logger.error(f"AccountActivitySync: transaction {values['activity_id']} could not be stored, skipped: {e}")
                 skipped.append(f"activity {values['activity_id']}: {reason}")
+                await self._recover(db)
                 continue
             known.add(values["activity_id"])
             added.append(txn)
-        await db.commit()
         return start, added, skipped
+
+    @staticmethod
+    async def _recover(db: AsyncSession) -> None:
+        """Roll back after a refused row and reload what the session holds: a rollback expires every loaded object."""
+        await db.rollback()
+        for obj in list(db.sync_session.identity_map.values()):
+            await db.refresh(obj)
+
+    async def _without_context(self, db: AsyncSession, user_id: str, now: datetime) -> list[BrokerTransaction]:
+        """
+        Fills inside the overlap window that have no context row yet: those an
+        earlier run stored but could not read the market for (quotes down, or
+        the run failed after the fills were written).
+        """
+        return list((await db.execute(
+            select(BrokerTransaction)
+            .outerjoin(BrokerFillContext, BrokerFillContext.transaction_id == BrokerTransaction.id)
+            .where(BrokerTransaction.user_id == user_id,
+                   BrokerTransaction.time >= _naive_utc(now - TRANSACTION_OVERLAP),
+                   BrokerFillContext.id.is_(None))
+            .order_by(BrokerTransaction.time)
+        )).scalars().all())
 
     async def _sync_orders(self, db: AsyncSession, user_id: str, account: BrokerAccount, start: datetime, now: datetime) -> int:
         raw_rows = await self._provider.get_orders(account.account_hash, start, now)
@@ -337,7 +365,7 @@ class AccountActivitySync:
         return count
 
     async def _capture_contexts(self, db: AsyncSession, user_id: str, transactions: list[BrokerTransaction], now: datetime) -> int:
-        """Quotes and ATR for every new option fill; daily candles stand in for fills older than the live window."""
+        """Quotes and ATR for every option fill still without a context; daily candles stand in for fills older than the live window."""
         fills = [t for t in transactions if t.asset_type in ("OPTION", "MULTI") and t.underlying_symbol]
         if not fills:
             return 0
