@@ -951,8 +951,10 @@ async def get_trade_fills(
     the rest) plus the context captured at the poll after the fill: atr_used
     (|underlying net change| / daily ATR14), atr14, underlying_net_change,
     option_bid, option_ask, spread, spread_pct_mid, context_kind
-    ("live" from quotes at the poll, "daily" from the day's candle for older
-    fills), context_captured_at and context_lag_seconds.
+    ("live" from quotes at the poll; "minute" for a context captured more than
+    30 minutes after the fill, read from the underlying's one-minute bar at the
+    fill, with no option quote; "daily" from the day's candle for older fills or
+    when no bar is found), context_captured_at and context_lag_seconds.
 
     Args:
         start_date: First trade date to include, YYYY-MM-DD. Omit for all stored fills.

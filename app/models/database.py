@@ -1107,7 +1107,7 @@ class BrokerFillContext(Base):
     user_id = Column(String(36), ForeignKey("users.id"), nullable=False)
     transaction_id = Column(Integer, ForeignKey("broker_transactions.id"), nullable=False, unique=True)
     captured_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
-    kind = Column(String(12), nullable=False, default="live")  # live (quotes at the poll) | daily (from the day's candle)
+    kind = Column(String(12), nullable=False, default="live")  # live (quotes at the poll) | minute (the underlying's bar at the fill) | daily (the day's candle)
     lag_seconds = Column(Integer, nullable=True)             # capture time minus fill time
     underlying_symbol = Column(String(20), nullable=True)
     underlying_last = Column(Numeric(14, 4), nullable=True)

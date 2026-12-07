@@ -18,7 +18,7 @@ from app.models.database import (
 from app.providers.schwab_account import iso_utc, option_symbol
 from app.services.broker_activity import (
     FILL_COLUMNS, daily_context_from_candles, fill_context_values, fill_row, in_market_hours,
-    normalize_order, normalize_transaction, parse_option_symbol, parse_time, wilder_atr,
+    minute_context_from_candles, normalize_order, normalize_transaction, parse_option_symbol, parse_time, wilder_atr,
 )
 from app.services.trade_fills import list_fill_rows
 
@@ -93,6 +93,12 @@ def candles(days=40, start=date(2026, 9, 1), base=100.0, rng=2.0):
             close = close + rng / 2
         day += timedelta(days=1)
     return out
+
+
+def minute_bars(start, closes):
+    """One-minute candles from `start`, one per close."""
+    return [{"open": c, "high": c, "low": c, "close": c, "volume": 10,
+             "datetime": int((start + timedelta(minutes=i)).timestamp() * 1000)} for i, c in enumerate(closes)]
 
 
 # ── Normalization ────────────────────────────────────────────────────────────
@@ -188,6 +194,25 @@ class TestAtr:
         assert atr == 2.0 and as_of == date(2026, 10, 22)
         assert quote["lastPrice"] - quote["closePrice"] == pytest.approx(1.0)
 
+    def test_minute_context_reads_the_bar_the_fill_falls_in(self):
+        fill = datetime(2026, 10, 23, 14, 31, 5, tzinfo=timezone.utc)
+        bars = minute_bars(datetime(2026, 10, 23, 14, 29, tzinfo=timezone.utc), [118.0, 118.2, 118.9, 119.4])
+        quote, atr, as_of = minute_context_from_candles(bars, candles(40), fill)
+        # the 14:31 bar, not the later 14:32 one; the previous close is the last daily candle before the day
+        assert quote["lastPrice"] == 118.9 and quote["closePrice"] == candles(40)[37]["close"] == 138.0
+        assert atr == 2.0 and as_of == date(2026, 10, 22)
+        values = fill_context_values(fill, fill + timedelta(hours=5), "SPY", None, quote, {}, atr, as_of, kind="minute")
+        assert values["underlying_net_change"] == pytest.approx(-19.1) and values["atr_used"] == 9.55
+        assert values["option_bid"] is None and values["spread"] is None and values["lag_seconds"] == 18000
+
+    def test_minute_context_needs_a_bar_near_the_fill(self):
+        fill = datetime(2026, 10, 23, 14, 31, 5, tzinfo=timezone.utc)
+        assert minute_context_from_candles([], candles(40), fill) is None
+        stale = minute_bars(datetime(2026, 10, 23, 14, 20, tzinfo=timezone.utc), [118.0])
+        assert minute_context_from_candles(stale, candles(40), fill) is None
+        after = minute_bars(datetime(2026, 10, 23, 14, 32, tzinfo=timezone.utc), [118.0])
+        assert minute_context_from_candles(after, candles(40), fill) is None
+
 
 class TestMarketHours:
     def test_boundaries(self):
@@ -218,7 +243,12 @@ class FakeProvider:
             "SPY   261024C00580000": {"quote": {"bidPrice": 12.2, "askPrice": 12.5, "mark": 12.35, "lastPrice": 12.34, "openInterest": 4100, "totalVolume": 950}},
             "QQQ   261024P00495000": {"quote": {"bidPrice": 1.9, "askPrice": 2.1, "mark": 2.0}},
         }
+        self.minute_bars = []
         self.calls = []
+
+    async def get_minute_candles(self, symbol, start, end):
+        self.calls.append(("minutes", symbol, start, end))
+        return self.minute_bars
 
     async def get_account_numbers(self):
         self.calls.append("numbers")
@@ -262,8 +292,14 @@ async def _db_setup(monkeypatch):
 NOW = datetime(2026, 10, 23, 15, 10, tzinfo=timezone.utc)  # 11:10 ET, nine minutes after the vertical filled
 
 
+@pytest.fixture
+def wide_live_window(monkeypatch):
+    """The sample single fill is 39 minutes old at NOW: tests about other things read it as live."""
+    monkeypatch.setattr("app.agents.account_activity_sync.LIVE_CONTEXT_WINDOW", timedelta(minutes=45))
+
+
 @pytest.mark.asyncio
-async def test_first_run_pulls_accounts_fills_orders_and_context():
+async def test_first_run_pulls_accounts_fills_orders_and_context(wide_live_window):
     provider = FakeProvider()
     sync = AccountActivitySync(provider, now=lambda: NOW)
     async with _sessions() as db:
@@ -390,7 +426,8 @@ async def test_a_row_the_database_refuses_is_skipped_and_retried(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_fill_left_without_context_gets_one_on_the_next_run():
+async def test_a_fill_left_without_context_gets_one_on_the_next_run(monkeypatch):
+    monkeypatch.setattr("app.agents.account_activity_sync.LIVE_CONTEXT_WINDOW", timedelta(hours=1))
     provider = FakeProvider()
     real_quotes, down = provider.get_quotes, {"on": True}
 
@@ -441,6 +478,39 @@ async def test_old_fills_get_a_daily_context():
 
 
 @pytest.mark.asyncio
+async def test_a_late_fill_gets_the_minute_bar_at_the_fill_not_a_stale_quote():
+    """OTA-865: 39 minutes after the single fill, the quote at the poll is not the market at the fill."""
+    provider = FakeProvider()
+    provider.minute_bars = minute_bars(datetime(2026, 10, 23, 14, 29, tzinfo=timezone.utc), [137.0, 137.2, 137.5, 139.0])
+    async with _sessions() as db:
+        result = await AccountActivitySync(provider, now=lambda: NOW).run(db)
+        assert result.status == "ok" and result.contexts_captured == 2
+        txns = (await db.execute(select(BrokerTransaction).order_by(BrokerTransaction.time))).scalars().all()
+        contexts = {c.transaction_id: c for c in (await db.execute(select(BrokerFillContext))).scalars().all()}
+        late, fresh = contexts[txns[0].id], contexts[txns[1].id]
+        assert late.kind == "minute" and late.lag_seconds == 39 * 60 - 5
+        assert float(late.underlying_last) == 137.5 and float(late.underlying_net_change) == -0.5 and late.atr_used == 0.25
+        assert late.option_bid is None and late.option_ask is None and late.spread is None
+        assert fresh.kind == "live" and float(fresh.option_bid) == 1.9
+        # one read of the day's bars, and the late fill's symbols are left out of the quotes call
+        assert len([c for c in provider.calls if isinstance(c, tuple) and c[0] == "minutes"]) == 1
+        quoted = next(c[1] for c in provider.calls if isinstance(c, tuple) and c[0] == "quotes")
+        assert "SPY" not in quoted and "QQQ" in quoted
+        row = (await list_fill_rows(db, "user-don"))["rows"][0]
+        assert row["context_kind"] == "minute" and row["atr_used"] == 0.25 and row["option_bid"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_late_fill_without_minute_bars_falls_back_to_the_days_candle():
+    provider = FakeProvider()   # no minute bars
+    async with _sessions() as db:
+        await AccountActivitySync(provider, now=lambda: NOW).run(db)
+        txns = (await db.execute(select(BrokerTransaction).order_by(BrokerTransaction.time))).scalars().all()
+        contexts = {c.transaction_id: c for c in (await db.execute(select(BrokerFillContext))).scalars().all()}
+        assert contexts[txns[0].id].kind == "daily" and contexts[txns[0].id].option_bid is None
+
+
+@pytest.mark.asyncio
 async def test_no_owner_user_records_an_error_run():
     async with _sessions() as db:
         db.add(User(id="user-two", username="two", email="two@example.com", role="admin", is_active=True))
@@ -455,7 +525,7 @@ async def test_no_owner_user_records_an_error_run():
 
 
 @pytest.mark.asyncio
-async def test_fill_rows_match_the_dashboard_shape_and_are_user_scoped():
+async def test_fill_rows_match_the_dashboard_shape_and_are_user_scoped(wide_live_window):
     sync = AccountActivitySync(FakeProvider(), now=lambda: NOW)
     async with _sessions() as db:
         await sync.run(db)

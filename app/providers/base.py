@@ -180,6 +180,14 @@ class AccountActivityProvider(ABC):
         """Daily OHLC candles oldest first: [{open, high, low, close, volume, datetime}]."""
         ...
 
+    async def get_minute_candles(self, symbol: str, start: datetime, end: datetime) -> list[dict]:
+        """
+        One-minute candles in [start, end], oldest first, datetime = bar start in
+        epoch milliseconds (OTA-865). An adapter without intraday history keeps this
+        default: no candles, and the poller falls back to the day's candle.
+        """
+        return []
+
     @abstractmethod
     async def health_check(self) -> bool:
         ...
