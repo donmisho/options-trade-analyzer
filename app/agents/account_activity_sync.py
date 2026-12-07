@@ -54,6 +54,7 @@ class SyncResult:
     run_id: Optional[int] = None
     accounts: int = 0
     transactions_new: int = 0
+    transactions_skipped: int = 0     # rows the database refused; the run goes on without them
     orders_upserted: int = 0
     contexts_captured: int = 0
     message: Optional[str] = None
@@ -74,6 +75,23 @@ def _aware(moment: Optional[datetime]) -> Optional[datetime]:
     if moment is None:
         return None
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def fit_columns(model, values: dict) -> dict:
+    """
+    Clip each string to the length of the column it goes into.
+
+    The broker adds values without notice (an ETF share trade arrives with the
+    asset type COLLECTIVE_INVESTMENT, 21 characters against a 20-character
+    column), and on Azure SQL one over-long value fails the whole insert. The
+    full value stays in raw_json.
+    """
+    for column in model.__table__.columns:
+        value, length = values.get(column.name), getattr(column.type, "length", None)
+        if isinstance(value, str) and length and len(value) > length:
+            logger.warning(f"AccountActivitySync: {model.__tablename__}.{column.name} clipped to {length} characters: {value!r}")
+            values[column.name] = value[:length]
+    return values
 
 
 def account_labels() -> dict:
@@ -149,9 +167,12 @@ class AccountActivitySync:
             accounts = await self._sync_accounts(db, user_id)
             result.accounts = len(accounts)
             new_transactions: list[BrokerTransaction] = []
+            refused: list[str] = []
             window_start = None
             for account in accounts:
-                start, added = await self._sync_transactions(db, user_id, account, now)
+                start, added, skipped = await self._sync_transactions(db, user_id, account, now)
+                result.transactions_skipped += len(skipped)
+                refused.extend(skipped)
                 window_start = start if window_start is None or start < window_start else window_start
                 new_transactions.extend(added)
                 result.transactions_new += len(added)
@@ -161,7 +182,11 @@ class AccountActivitySync:
             run.window_start = _naive_utc(window_start)
             run.window_end = _naive_utc(now)
             result.contexts_captured = await self._capture_contexts(db, user_id, new_transactions, now)
-            return await self._finish(db, run, result, "ok", None)
+            note = None
+            if refused:
+                note = (f"{len(refused)} transaction(s) could not be stored and will be tried again next run: "
+                        + "; ".join(refused[:3]))[:1000]
+            return await self._finish(db, run, result, "ok", note)
         except Exception as e:
             logger.error(f"AccountActivitySync: run failed: {e}", exc_info=True)
             try:
@@ -238,7 +263,7 @@ class AccountActivitySync:
             select(BrokerTransaction.activity_id).where(
                 BrokerTransaction.account_id == account.id, BrokerTransaction.time >= _naive_utc(start) - timedelta(days=1))
         )).scalars().all())
-        added = []
+        added, skipped = [], []
         for raw in raw_rows:
             try:
                 values = normalize_transaction(raw)
@@ -248,13 +273,25 @@ class AccountActivitySync:
             if values["activity_id"] is None or values["activity_id"] in known:
                 continue
             values["time"] = _naive_utc(values["time"])
+            fit_columns(BrokerTransaction, values)
             txn = BrokerTransaction(user_id=user_id, account_id=account.id, provider="schwab",
                                     captured_at=_naive_utc(now), **values)
-            db.add(txn)
+            # Each row is written under its own savepoint, so a row the database
+            # refuses is left out and logged instead of taking every other fill
+            # of the run down with it. It is not marked known: the next run tries it again.
+            try:
+                async with db.begin_nested():
+                    db.add(txn)
+                    await db.flush()
+            except Exception as e:
+                reason = str(getattr(e, "orig", None) or e).splitlines()[0][:200]
+                logger.error(f"AccountActivitySync: transaction {values['activity_id']} could not be stored, skipped: {e}")
+                skipped.append(f"activity {values['activity_id']}: {reason}")
+                continue
             known.add(values["activity_id"])
             added.append(txn)
         await db.commit()
-        return start, added
+        return start, added, skipped
 
     async def _sync_orders(self, db: AsyncSession, user_id: str, account: BrokerAccount, start: datetime, now: datetime) -> int:
         raw_rows = await self._provider.get_orders(account.account_hash, start, now)
