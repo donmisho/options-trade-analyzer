@@ -11,7 +11,9 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.agents.account_activity_sync import AccountActivitySync, account_labels, fit_columns, resolve_owner_user_id
+from app.agents.account_activity_sync import (
+    AccountActivitySync, account_labels, fit_columns, poll_minutes, resolve_owner_user_id,
+)
 from app.models.database import (
     Base, BrokerAccount, BrokerFillContext, BrokerOrder, BrokerSyncRun, BrokerTransaction, User,
 )
@@ -544,6 +546,87 @@ async def test_a_minute_read_that_keeps_failing_gives_way_to_the_days_candle(mon
         txns = (await db.execute(select(BrokerTransaction).order_by(BrokerTransaction.time))).scalars().all()
         contexts = {c.transaction_id: c for c in (await db.execute(select(BrokerFillContext))).scalars().all()}
         assert contexts[txns[0].id].kind == "daily"
+
+
+@pytest.mark.asyncio
+async def test_a_late_context_that_cannot_be_read_is_not_retried_every_minute():
+    """OTA-866: polling every minute, a stored late fill whose bars cannot be read is tried once per LATE_CONTEXT_RETRY."""
+    provider = FakeProvider()
+
+    async def broken(symbol, start, end):
+        provider.calls.append(("minutes", symbol, start, end))
+        raise RuntimeError("pricehistory 502")
+    working = provider.get_minute_candles
+    provider.get_minute_candles = broken
+    clock = {"now": NOW}
+    sync = AccountActivitySync(provider, now=lambda: clock["now"])
+
+    def bar_reads():
+        return len([c for c in provider.calls if isinstance(c, tuple) and c[0] == "minutes"])
+
+    async def run_at(minutes, **kwargs):
+        clock["now"] = NOW + timedelta(minutes=minutes)
+        return await sync.run(db, **kwargs)
+
+    async with _sessions() as db:
+        first = await run_at(0)                          # the late fill is new to this run: tried, deferred
+        assert first.status == "ok" and first.contexts_captured == 1 and bar_reads() == 1
+        await run_at(1)                                  # now a stored fill: the first retry
+        assert bar_reads() == 2
+        for minute in range(2, 16):                      # then left alone while the interval runs
+            result = await run_at(minute)
+            assert result.status == "ok" and result.contexts_captured == 0
+        assert bar_reads() == 2
+        await run_at(15, trigger="manual", force=True)   # a manual run does not wait
+        assert bar_reads() == 3
+        await run_at(16)                                 # the interval now counts from the manual run
+        assert bar_reads() == 3
+        provider.get_minute_candles = working
+        provider.minute_bars = minute_bars(datetime(2026, 10, 23, 14, 29, tzinfo=timezone.utc), [137.0, 137.2, 137.5])
+        last = await run_at(30)
+        assert last.contexts_captured == 1
+        txns = (await db.execute(select(BrokerTransaction).order_by(BrokerTransaction.time))).scalars().all()
+        contexts = {c.transaction_id: c for c in (await db.execute(select(BrokerFillContext))).scalars().all()}
+        assert contexts[txns[0].id].kind == "minute"
+
+
+@pytest.mark.asyncio
+async def test_a_fill_inside_the_live_window_is_retried_on_the_next_poll(monkeypatch):
+    """OTA-866: the retry interval is for late fills only; a live one whose quotes failed is read a minute later."""
+    monkeypatch.setattr("app.agents.account_activity_sync.LIVE_CONTEXT_WINDOW", timedelta(hours=1))
+    provider = FakeProvider()
+    real_quotes, down = provider.get_quotes, {"on": True}
+
+    async def quotes(symbols):
+        if down["on"]:
+            raise RuntimeError("quotes unavailable")
+        return await real_quotes(symbols)
+
+    provider.get_quotes = quotes
+    clock = {"now": NOW}
+    sync = AccountActivitySync(provider, now=lambda: clock["now"])
+    async with _sessions() as db:
+        assert (await sync.run(db)).contexts_captured == 0
+        down["on"] = False
+        clock["now"] = NOW + timedelta(minutes=1)
+        result = await sync.run(db)
+        assert result.contexts_captured == 2
+        contexts = (await db.execute(select(BrokerFillContext))).scalars().all()
+        assert all(c.kind == "live" for c in contexts)
+
+
+def test_poll_minutes_is_held_between_one_and_thirty(monkeypatch):
+    for setting, held in ((1, 1), (5, 5), (15, 15), (30, 30), (0, 1), (-3, 1), (45, 30), (None, 1)):
+        monkeypatch.setattr("app.agents.account_activity_sync.settings.broker_activity_poll_minutes", setting)
+        assert poll_minutes() == held
+
+
+def test_the_status_route_names_the_schedule_in_force(monkeypatch):
+    from app.api.account_activity_routes import schedule_text
+    monkeypatch.setattr("app.agents.account_activity_sync.settings.broker_activity_poll_minutes", 1)
+    assert schedule_text() == "Mon-Fri every minute, 09:30-16:45 ET"
+    monkeypatch.setattr("app.agents.account_activity_sync.settings.broker_activity_poll_minutes", 15)
+    assert schedule_text() == "Mon-Fri every 15 minutes, 09:30-16:45 ET"
 
 
 @pytest.mark.asyncio
