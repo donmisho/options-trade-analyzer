@@ -46,12 +46,16 @@ def pushing_session(push=0.5, push_volume=300):
 
 
 def daily_candles():
-    """Twenty sessions before 11-24 with a 4.00 range and a 100.00 close: D ATR 4.00."""
+    """
+    Twenty sessions before 11-24 with a 4.00 range: D ATR 4.00. They close at 100.00 but
+    for the last, at 99.00, so a session that opens at 100.00 is an up day once it drifts.
+    """
     day = datetime(2026, 11, 23, 5, 0, tzinfo=UTC)
     out = []
     while len(out) < 20:
         if day.weekday() < 5:
-            out.append({"datetime": ms(day), "open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0, "volume": 1000})
+            out.append({"datetime": ms(day), "open": 100.0, "high": 102.0, "low": 98.0,
+                        "close": 100.0 if out else 99.0, "volume": 1000})
         day -= timedelta(days=1)
     return out
 
@@ -129,8 +133,9 @@ async def test_a_run_writes_one_row_per_symbol_and_reads_the_chain_only_when_rea
     rows = await rows_by_symbol(db)
     iwm, spy = rows["IWM"], rows["SPY"]
     assert iwm.status == "signal" and iwm.direction == "call" and iwm.user_id == USER
-    assert iwm.atr == 4.0 and iwm.prev_close == 100.0 and iwm.push_pct_atr == 12.5 and iwm.volume_ratio == 3.0
-    assert (iwm.gate_trend, iwm.gate_push, iwm.gate_volume, iwm.gate_room, iwm.gate_contract) == (True,) * 5
+    assert iwm.atr == 4.0 and iwm.prev_close == 99.0 and iwm.push_pct_atr == 12.5 and iwm.volume_ratio == 3.0
+    assert (iwm.gate_day, iwm.gate_trend, iwm.gate_push, iwm.gate_volume, iwm.gate_room, iwm.gate_contract) == (True,) * 6
+    assert iwm.day_dir == "up" and abs(iwm.atr_used_pct - 46.25) < 0.06 and abs(iwm.call_room_pct - 53.75) < 0.06
     assert iwm.option_symbol == "IWM   261201C00100000" and iwm.dte == 7 and iwm.spread_pct == 0.67
     assert iwm.push_bar_at == (OPEN + timedelta(minutes=35)).replace(tzinfo=None)
     assert spy.status == "watch" and spy.gate_push is False and spy.option_symbol is None
@@ -237,6 +242,9 @@ async def test_get_signals_serves_only_the_callers_rows(db, monkeypatch):
         assert iwm["evaluated_at"].startswith("2026-11-24T09:10:10")              # Central display zone
         assert iwm["push_bar_at"].startswith("2026-11-24T09:05:00")
         assert out["rules"]["push_min_pct_atr"] == 10.0 and out["rules"]["spread_max_pct"] == 3.0
+        assert out["rules"]["day_move_min_pct"] == 33.0 and out["rules"]["room_used_max_pct"] == 110.0
+        assert "atr_used_max_pct" not in out["rules"]
+        assert iwm["day_dir"] == "up" and iwm["gate_day"] is True and iwm["put_room_pct"] is not None
         assert out["monitor"]["enabled"] is True and out["monitor"]["last_run"]["signals"] == 1
 
         assert [r["symbol"] for r in (await mcp_routes.get_signals(status="watch"))["rows"]] == ["SPY"]

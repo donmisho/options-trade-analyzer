@@ -46,7 +46,8 @@ _CHAIN_STRIKE_RANGE_PCT = 6.0
 _UNDERLYING_FIELDS = (
     "direction", "message", "price", "vwap", "trend_15m", "push", "push_pct_atr", "push_strong",
     "volume_ratio", "atr", "prev_close", "net_change", "atr_used_pct", "range_used_pct",
-    "gate_trend", "gate_push", "gate_volume", "gate_room",
+    "day_dir", "call_room_pct", "put_room_pct",
+    "gate_day", "gate_trend", "gate_push", "gate_volume", "gate_room",
 )
 _CONTRACT_FIELDS = ("gate_contract", "option_symbol", "put_call", "expiration", "dte", "strike", "delta",
                     "option_bid", "option_ask", "option_mid", "spread_pct")

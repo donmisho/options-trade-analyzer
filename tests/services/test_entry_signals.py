@@ -1,15 +1,16 @@
-"""Entry signal rules: VWAP, 15-minute trend, 5-minute push, volume, ATR room, contract pick."""
+"""Entry signal rules: the day's move, VWAP, 15-minute trend, 5-minute push, volume, room, contract pick."""
 
 from datetime import datetime, timedelta, timezone
 
 from app.services.entry_signals import (
-    EntryRules, evaluate_underlying, pick_contract, session_vwap, spread_pct, trend_15m,
+    EntryRules, day_direction, evaluate_underlying, pick_contract, session_vwap, spread_pct, trend_15m,
 )
 
 UTC = timezone.utc
 OPEN = datetime(2026, 11, 24, 14, 30, tzinfo=UTC)   # 09:30 New York
 ATR = 4.0
-PREV_CLOSE = 100.0
+PREV_CLOSE = 99.0      # the sessions below open at 100.00: an up day once they have drifted
+DOWN_CLOSE = 101.0     # the same open seen from above: a down day
 
 
 def minute(i, open_, close, volume=100):
@@ -53,14 +54,51 @@ def test_ready_call_when_every_gate_passes():
     assert out["volume_ratio"] == 3.0
     assert out["push_bar_utc"] == OPEN + timedelta(minutes=35)
     assert out["price"] > out["vwap"] and out["trend_15m"] == "up"
-    assert out["atr_used_pct"] < 70
-    assert (out["gate_trend"], out["gate_push"], out["gate_volume"], out["gate_room"]) == (True, True, True, True)
+    assert abs(out["atr_used_pct"] - 46.25) < 0.06 and out["day_dir"] == "up"       # up 1.85 on a 4.00 ATR
+    gates = ("gate_day", "gate_trend", "gate_push", "gate_volume", "gate_room")
+    assert [out[g] for g in gates] == [True] * 5
 
 
 def test_ready_put_on_a_down_session():
-    out = evaluate_underlying(session(push=-0.7, drift=-0.01), ATR, PREV_CLOSE, NOW)
-    assert out["status"] == "ready" and out["direction"] == "put"
+    out = evaluate_underlying(session(push=-0.7, drift=-0.01), ATR, DOWN_CLOSE, NOW)
+    assert out["status"] == "ready" and out["direction"] == "put" and out["day_dir"] == "down"
     assert out["push_strong"] is True and out["trend_15m"] == "down"
+
+
+def test_day_direction_sets_at_the_floor_and_holds_to_the_hold_band():
+    def after(*moves):   # moves in percent of a 4.00 ATR from a 100.00 prior close
+        return day_direction([100.0 + m * 0.04 for m in moves], 100.0, 4.0)
+    assert after(20) is None
+    assert after(20, 34) == "up"
+    assert after(34, 28) == "up"                 # under the floor, inside the hold band
+    assert after(34, 24) is None                 # out of the hold band
+    assert after(34, 24, 28) is None             # and not set again until the floor
+    assert after(-34, -26) == "down"
+    assert after(-34, -24) is None
+    assert after(34, -34) == "down"
+    assert day_direction([], 100.0, 4.0) is None
+
+
+def test_a_flat_day_is_idle_whatever_the_trend_and_the_push_say():
+    out = evaluate_underlying(session(), ATR, 100.0, NOW)                  # up 0.85 on a 4.00 ATR: 21%
+    assert out["status"] == "idle" and out["day_dir"] is None and out["direction"] == "call"
+    assert out["gate_day"] is False and out["gate_trend"] is True and out["gate_push"] is True
+    assert out["gate_room"] is True                                        # nothing spent in a direction that is not set
+    assert out["message"].startswith("flat: day's move 21.") and out["message"].endswith("% of D ATR, floor 33%")
+
+
+def test_an_entry_against_the_day_is_idle():
+    out = evaluate_underlying(session(), ATR, 103.0, NOW)                  # rallying, but down 2.15 on the day
+    assert out["day_dir"] == "down" and out["direction"] == "call"
+    assert out["gate_day"] is False and out["gate_trend"] is True and out["gate_room"] is True
+    assert out["status"] == "idle" and out["message"] == "call is against the down day"
+
+
+def test_the_day_range_reaches_the_prior_close_and_room_is_per_side():
+    out = evaluate_underlying(session(), ATR, PREV_CLOSE, NOW)             # low 99.00 (prior close), high 100.86
+    assert out["range_used_pct"] == 46.5
+    assert abs(out["call_room_pct"] - 53.75) < 0.06                        # 100 - (100.85 - 99.00) / 4.00
+    assert abs(out["put_room_pct"] - 99.75) < 0.06                         # 100 - (100.86 - 100.85) / 4.00
 
 
 def test_watch_when_trend_and_room_pass_without_a_push():
@@ -80,9 +118,17 @@ def test_push_against_the_trend_fails_the_trend_gate():
     assert out["gate_trend"] is False and out["status"] == "idle"
 
 
-def test_no_room_once_the_day_has_used_the_atr():
-    out = evaluate_underlying(session(), ATR, PREV_CLOSE - 3.0, NOW)       # already up over 3 of a 4 ATR
-    assert out["gate_room"] is False and out["atr_used_pct"] > 70 and out["status"] == "idle"
+def test_no_limit_on_the_days_move_short_of_the_room_gate():
+    out = evaluate_underlying(session(), ATR, 97.65, NOW)                  # up 3.20 on a 4.00 ATR: 80%
+    assert out["atr_used_pct"] == 80.0 and out["gate_room"] is True and out["status"] == "ready"
+
+
+def test_no_room_once_the_days_side_has_travelled_the_limit():
+    out = evaluate_underlying(session(), ATR, 96.4, NOW)                   # 4.45 up from the low: 111% of the ATR
+    assert out["day_dir"] == "up" and out["gate_room"] is False and out["status"] == "idle"
+    assert out["call_room_pct"] < -10 and out["message"].startswith("ATR spent: 111% of D ATR travelled on the up side")
+    loose = evaluate_underlying(session(), ATR, 96.4, NOW, EntryRules(room_used_max_pct=120))
+    assert loose["gate_room"] is True and loose["status"] == "ready"
 
 
 def test_the_forming_five_minute_bar_is_not_the_push_bar():
