@@ -89,7 +89,7 @@ def notify_auth_error(message: Optional[str]) -> None:
     """Alert that a poll just failed on the expired Schwab refresh token.
 
     Called by the poller on the FIRST failing run of an outage — the caller owns
-    the dedupe so the 15-minute cadence does not spam. Loud log + App Insights
+    the dedupe so the every-minute cadence does not spam. Loud log + App Insights
     span; never raises.
     """
     logger.error(

@@ -1,7 +1,8 @@
 """
 Account activity sync (OTA-855).
 
-Every 15 minutes in market hours (APScheduler, wired in main.py) or on demand
+Every minute in market hours (APScheduler, wired in main.py; the interval is
+BROKER_ACTIVITY_POLL_MINUTES, OTA-866) or on demand
 (POST /api/v1/account-activity/run), pull the brokerage's record into the
 broker_* tables:
 
@@ -50,10 +51,25 @@ ORDER_OVERLAP = timedelta(days=7)
 # LIVE_CONTEXT_WINDOW old, a fill gets the quotes at the poll ("live"). Older, up to
 # MINUTE_CONTEXT_WINDOW, it gets the underlying's one-minute bar at the fill ("minute",
 # no option quote). Older still, or with no bar, the day's candle ("daily").
-LIVE_CONTEXT_WINDOW = timedelta(minutes=30)   # two polls: one missed run still reads live
+LIVE_CONTEXT_WINDOW = timedelta(minutes=30)   # set when the poll was every 15 minutes (two polls); kept, so a short outage still reads live
 MINUTE_CONTEXT_WINDOW = timedelta(days=5)
 MINUTE_RETRY_WINDOW = timedelta(days=1)       # a failed bar read defers the context this long, then the day's candle stands in
+# OTA-866: the poll is every minute, but a stored fill past the live window whose context
+# could not be read costs a candles read per underlying and a minute-bar read per day to
+# try again. Scheduled runs try those this often, as they did at the 15-minute cadence.
+LATE_CONTEXT_RETRY = timedelta(minutes=15)
 SESSION_OPEN_UTC, SESSION_CLOSE_UTC = 13, 22   # hours that cover the regular session in either DST state
+POLL_MINUTES_MAX = 30
+
+
+def poll_minutes() -> int:
+    """Minutes between scheduled polls: BROKER_ACTIVITY_POLL_MINUTES, held to 1-30."""
+    return min(POLL_MINUTES_MAX, max(1, int(settings.broker_activity_poll_minutes or 1)))
+
+
+def _wants_context(txn) -> bool:
+    """Only an option fill with a known underlying gets a context row."""
+    return txn.asset_type in ("OPTION", "MULTI") and bool(txn.underlying_symbol)
 
 
 @dataclass
@@ -139,8 +155,10 @@ class AccountActivitySync:
         self._last_run: Optional[SyncResult] = None
         self._running = False
         # OTA-857: fire the refresh-token auth-error alert once per outage, not on
-        # every 15-minute poll. Reset to False by the first successful run.
+        # every poll. Reset to False by the first successful run.
         self._auth_error_alerted = False
+        # OTA-866: when a scheduled run last tried the stored fills past the live window.
+        self._late_retry_at: Optional[datetime] = None
 
     @property
     def last_run(self) -> Optional[SyncResult]:
@@ -192,6 +210,7 @@ class AccountActivitySync:
             # The run's new fills, plus stored fills still waiting for a context.
             new_ids = {t.id for t in new_transactions}
             waiting = [t for t in await self._without_context(db, user_id, now) if t.id not in new_ids]
+            waiting = self._waiting_due(waiting, now, trigger)
             result.contexts_captured = await self._capture_contexts(db, user_id, new_transactions + waiting, now)
             note = None
             if refused:
@@ -328,6 +347,21 @@ class AccountActivitySync:
             .order_by(BrokerTransaction.time)
         )).scalars().all())
 
+    def _waiting_due(self, waiting: list[BrokerTransaction], now: datetime, trigger: str) -> list[BrokerTransaction]:
+        """
+        Of the stored fills still without a context, the ones to try on this run.
+        A fill inside the live window is tried every run: one quotes call covers
+        them all. A scheduled run tries the older ones once per LATE_CONTEXT_RETRY;
+        a manual run tries them all.
+        """
+        late = [t for t in waiting if _wants_context(t) and now - _aware(t.time) > LIVE_CONTEXT_WINDOW]
+        if not late:
+            return waiting
+        if trigger == "schedule" and self._late_retry_at is not None and now - self._late_retry_at < LATE_CONTEXT_RETRY:
+            return [t for t in waiting if t not in late]
+        self._late_retry_at = now
+        return waiting
+
     async def _sync_orders(self, db: AsyncSession, user_id: str, account: BrokerAccount, start: datetime, now: datetime) -> int:
         raw_rows = await self._provider.get_orders(account.account_hash, start, now)
         flat = []
@@ -377,7 +411,7 @@ class AccountActivitySync:
         the live window gets the underlying's one-minute bar at the fill instead of a
         quote read too late, and the day's candle when there is no bar.
         """
-        fills = [t for t in transactions if t.asset_type in ("OPTION", "MULTI") and t.underlying_symbol]
+        fills = [t for t in transactions if _wants_context(t)]
         if not fills:
             return 0
         live = [t for t in fills if now - _aware(t.time) <= LIVE_CONTEXT_WINDOW]

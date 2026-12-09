@@ -945,7 +945,7 @@ async def get_trade_fills(
     """Get the account's option fills with each fill's market context.
 
     Rows come from the broker activity tables the account activity poller fills
-    every 15 minutes in market hours from the Schwab Trader API, in the shape of
+    every minute in market hours from the Schwab Trader API, in the shape of
     the thinkorswim statement's Trades sheet (trade_datetime, symbol, strike,
     contract_count, contract_price, net_profit_loss, account, type, structure and
     the rest) plus the context captured at the poll after the fill: atr_used
@@ -1010,7 +1010,7 @@ async def get_working_orders(
     """Get the orders still resting at the broker: stops, targets and unfilled entries.
 
     Read-only. Rows come from the broker activity tables the account activity
-    poller refreshes every 15 minutes in market hours from the Schwab Trader API,
+    poller refreshes every minute in market hours from the Schwab Trader API,
     so an order placed, moved or cancelled since the last poll is not reflected:
     synced_at and sync_age_seconds say how old the picture is. Nothing here places,
     changes or cancels an order.
@@ -1362,8 +1362,6 @@ async def get_signals(symbols: str | None = None, status: str | None = None) -> 
 # MCP Tool — Schwab connection + poller status (dashboard header pill)
 # ---------------------------------------------------------------------------
 
-POLL_INTERVAL_MINUTES = 15  # matches CronTrigger(minute="*/15") in main.py
-
 
 def _display_iso(dt: Optional[datetime]) -> Optional[str]:
     """Render a datetime as ISO 8601 in the broker display timezone, with offset.
@@ -1399,10 +1397,13 @@ async def get_schwab_status() -> dict:
         A dict: connected (bool), refresh_token_expires_in_seconds (number),
         refresh_token_expires_at (iso), last_sync {started_at, status
         ("ok"|"auth_error"|"error"), fills_written, message}, poller {running,
-        interval_minutes}, app_url, as_of. On failure returns
+        interval_minutes (the interval in force, BROKER_ACTIVITY_POLL_MINUTES)},
+        app_url, as_of. On failure returns
         {"error": true, "error_code": ..., "message": ...} — the shape the pill
         also renders — rather than raising.
     """
+    from app.agents.account_activity_sync import poll_minutes
+
     t0 = time.monotonic()
     user_id = _get_mcp_user_id()
     if not user_id:
@@ -1466,7 +1467,7 @@ async def get_schwab_status() -> dict:
             "last_sync": last_sync,
             "poller": {
                 "running": bool(settings.broker_activity_poll_enabled),
-                "interval_minutes": POLL_INTERVAL_MINUTES,
+                "interval_minutes": poll_minutes(),
             },
             "app_url": app_url,
             "as_of": _display_iso(datetime.now(timezone.utc)),

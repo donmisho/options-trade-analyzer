@@ -54,9 +54,12 @@ class Settings(BaseSettings):
     schwab_callback_url: str = "https://127.0.0.1:8000/api/v1/auth/schwab/callback"
 
     # --- Account activity poller (OTA-855) ---
-    # Pulls Schwab transactions and orders into Azure SQL every 15 minutes in market hours
+    # Pulls Schwab transactions and orders into Azure SQL every minute in market hours
     # and captures the fill context (ATR used, option spread) of each new option fill.
     broker_activity_poll_enabled: bool = True
+    # Minutes between scheduled polls (OTA-866), held to 1-30. One poll is about five
+    # Trader API calls with two accounts; raise this to back the cadence off without a deploy.
+    broker_activity_poll_minutes: int = 1
     # The user the pulled rows belong to (Entra OID = users.id). Empty: the single admin user.
     broker_activity_user_id: Optional[str] = None
     # Labels by the last four digits of the account number, e.g. "7892=Options,1234=IRA".
