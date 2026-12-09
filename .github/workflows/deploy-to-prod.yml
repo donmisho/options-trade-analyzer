@@ -43,6 +43,9 @@ jobs:
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_8EE24AB74B6F4F9DB8156F19D3827F6E }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_5B5DBA52E1624F41AA812BFD64B8B490 }}
 
+      - name: Note when the deploy starts
+        run: echo "DEPLOY_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Deploy to Azure App Service
         uses: azure/webapps-deploy@v3
         with:
@@ -54,22 +57,29 @@ jobs:
         env:
           PROD_URL: "https://options-analyzer-api-d7aqhsdmd6f2anbc.centralus-01.azurewebsites.net"
         run: |
-          for i in {1..12}; do
+          # The old instance keeps answering until the new container is up (startup.sh installs
+          # the ODBC driver first, which takes minutes). Pass only on an instance that started
+          # after this deploy began: its uptime is shorter than the time since DEPLOY_STARTED.
+          for i in {1..60}; do
             response=$(curl -s -w "\n%{http_code}" "$PROD_URL/api/v1/health/detailed")
             http_code=$(echo "$response" | tail -n1)
             body=$(echo "$response" | sed '$d')
+            uptime=$(echo "$body" | jq -r '.uptime_seconds // empty' 2>/dev/null)
+            since_deploy=$(( $(date +%s) - DEPLOY_STARTED ))
 
             if [ "$http_code" = "200" ] && \
-               echo "$body" | grep -q '"database":{"status":"connected"'; then
-              echo "Smoke test passed on attempt $i"
+               echo "$body" | grep -q '"database":{"status":"connected"' && \
+               [ -n "$uptime" ] && \
+               awk -v u="$uptime" -v s="$since_deploy" 'BEGIN { exit !(u < s) }'; then
+              echo "Smoke test passed on attempt $i (instance up ${uptime}s, deploy began ${since_deploy}s ago)"
               echo "Response: $body"
               exit 0
             fi
 
-            echo "Attempt $i: http=$http_code, body=$body, sleeping 10s..."
+            echo "Attempt $i: http=$http_code, uptime=${uptime:-none}, deploy began ${since_deploy}s ago, sleeping 10s..."
             sleep 10
           done
-          echo "Error: Smoke test failed after 12 attempts (~2 minutes)."
+          echo "Error: no healthy new instance after 60 attempts (~10 minutes)."
           echo "Final http_code: $http_code"
           echo "Final body: $body"
           exit 1
