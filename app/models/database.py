@@ -1185,6 +1185,10 @@ class EntrySignal(Base):
     net_change = Column(Float, nullable=True)
     atr_used_pct = Column(Float, nullable=True)
     range_used_pct = Column(Float, nullable=True)
+    day_dir = Column(String(4), nullable=True)        # up | down; null on a flat day
+    call_room_pct = Column(Float, nullable=True)      # 100 - travel up from the day's low, % of D ATR
+    put_room_pct = Column(Float, nullable=True)       # 100 - travel down from the day's high, % of D ATR
+    gate_day = Column(Boolean, nullable=True)
     gate_trend = Column(Boolean, nullable=True)
     gate_push = Column(Boolean, nullable=True)
     gate_volume = Column(Boolean, nullable=True)

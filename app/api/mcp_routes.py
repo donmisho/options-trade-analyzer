@@ -1241,7 +1241,8 @@ SIGNAL_COLUMNS = [
     "symbol", "status", "direction", "message", "evaluated_at", "age_seconds", "status_since",
     "price", "vwap", "trend_15m", "push_bar_at", "push", "push_pct_atr", "push_strong", "volume_ratio",
     "atr", "prev_close", "net_change", "atr_used_pct", "range_used_pct",
-    "gate_trend", "gate_push", "gate_volume", "gate_room", "gate_contract",
+    "day_dir", "call_room_pct", "put_room_pct",
+    "gate_day", "gate_trend", "gate_push", "gate_volume", "gate_room", "gate_contract",
     "option_symbol", "put_call", "expiration", "dte", "strike", "delta",
     "option_bid", "option_ask", "option_mid", "spread_pct",
 ]
@@ -1263,16 +1264,28 @@ async def get_signals(symbols: str | None = None, status: str | None = None) -> 
 
     status per row: "signal" (every gate passes and a contract fits),
     "no_contract" (the underlying passes, no contract fits; see message), "watch"
-    (trend and ATR room pass, waiting for the 5-minute push), "idle", "no_data"
-    or "error" (see message). direction is "call" or "put".
+    (the day's move, the trend and the room pass, waiting for the 5-minute push),
+    "idle" (message says why when the day is flat, the room is spent or the entry
+    is against the day), "no_data" or "error" (see message). direction is "call"
+    or "put". day_dir is "up" or "down", null on a flat day.
 
-    Gates: gate_trend (price on the right side of the session VWAP and the
-    15-minute trend agrees), gate_push (the 5-minute bar at push_bar_at moved at
-    least rules.push_min_pct_atr of the daily ATR), gate_volume (that bar's volume
-    against the average of the 5-minute bars before it), gate_room (atr_used_pct,
-    the day's net move over the daily ATR, is under rules.atr_used_max_pct),
-    gate_contract (DTE, delta and spread_pct inside the rules). A null gate could
-    not be judged yet.
+    The day is the regular session. atr_used_pct is the size of the day's move,
+    |price - prior close| over the daily ATR; net_change carries its sign.
+    range_used_pct is the day's high minus its low over the daily ATR, with both
+    stretched to the prior close. call_room_pct is 100 minus the travel up from
+    the day's low and put_room_pct is 100 minus the travel down from the day's
+    high, each as a percent of the daily ATR; either can go negative.
+
+    Gates: gate_day (atr_used_pct reached rules.day_move_min_pct, held until it
+    falls under rules.day_move_hold_pct, and the entry is on the day's side: a
+    call on an up day, a put on a down day), gate_trend (price on the right side
+    of the session VWAP and the 15-minute trend agrees), gate_push (the 5-minute
+    bar at push_bar_at moved at least rules.push_min_pct_atr of the daily ATR),
+    gate_volume (that bar's volume against the average of the 5-minute bars
+    before it), gate_room (travel on the day's side, 100 minus that side's room,
+    is under rules.room_used_max_pct; rules.room_thin_used_pct is where a display
+    turns amber), gate_contract (DTE, delta and spread_pct inside the rules). A
+    null gate could not be judged yet.
 
     Args:
         symbols: Comma list of underlyings to keep, e.g. "IWM,NVDA". Omit for all.
