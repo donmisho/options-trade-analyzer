@@ -27,7 +27,13 @@ router = APIRouter(prefix="/account-activity", tags=["Account activity"])
 
 _sync = None
 _next_run_at: Optional[datetime] = None
-SCHEDULE_TEXT = "Mon-Fri every 15 minutes, 09:30-16:45 ET"
+
+
+def schedule_text() -> str:
+    """The schedule in force, from BROKER_ACTIVITY_POLL_MINUTES (OTA-866)."""
+    from app.agents.account_activity_sync import poll_minutes
+    every = poll_minutes()
+    return f"Mon-Fri every {'minute' if every == 1 else f'{every} minutes'}, 09:30-16:45 ET"
 
 
 def init_account_activity_routes(sync, next_run_at: Optional[datetime] = None) -> None:
@@ -68,7 +74,7 @@ async def account_activity_status(user: dict = Depends(require_read), db: AsyncS
     recorded = (await db.execute(select(BrokerSyncRun).order_by(BrokerSyncRun.started_at.desc()).limit(10))).scalars().all()
     return {
         "enabled": _sync is not None,
-        "schedule": SCHEDULE_TEXT,
+        "schedule": schedule_text(),
         "next_run_at": _next_run_at.isoformat() if _next_run_at else None,
         "last_run": None if last is None else {
             "status": last.status, "run_id": last.run_id, "accounts": last.accounts,

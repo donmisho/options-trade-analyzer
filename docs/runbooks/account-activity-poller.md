@@ -1,6 +1,6 @@
 # Account activity poller (OTA-855)
 
-Pulls the Schwab account statement into Azure SQL every 15 minutes in market hours and serves it back as the fill rows the Short-DTE Trade Lab dashboard reads. One Story, four moving parts:
+Pulls the Schwab account statement into Azure SQL every minute in market hours (OTA-866; every 15 minutes before that) and serves it back as the fill rows the Short-DTE Trade Lab dashboard reads. One Story, four moving parts:
 
 | Part | Where |
 |---|---|
@@ -17,13 +17,22 @@ Pulls the Schwab account statement into Azure SQL every 15 minutes in market hou
 4. For each new option fill: the underlying and option quotes at this poll and ATR14 (Wilder, from the daily candles before the trade date) → `broker_fill_context`. `atr_used` is |underlying net change| ÷ ATR14; `spread` is ask − bid, `spread_pct_mid` the spread over the mid. A fill older than six hours (a backfill) gets `kind = daily`: the day's candle stands in for the quote and no option spread is recorded.
 5. One `broker_sync_runs` row per run with the window, the counts and any error.
 
-The schedule fires every 15 minutes 09:00–16:45 ET Mon–Fri; the run stands down before 09:30. A manual run ignores the clock.
+The schedule fires every `BROKER_ACTIVITY_POLL_MINUTES` (default 1) 09:00–16:59 ET Mon–Fri, forty seconds into the minute so it does not start with the signal monitor; the run stands down before 09:30 and after 16:45. A manual run ignores the clock.
+
+### Cadence (OTA-866)
+
+- A run with nothing new is about five Trader API calls with two accounts: the account numbers, then transactions and orders for each. Quote and candle reads happen only for new fills.
+- A run still going when the next one is due is skipped (`max_instances=1`), so a slow run costs a minute, not a pile-up.
+- A stored fill past the 30-minute live window whose context could not be read is tried again every 15 minutes by scheduled runs, not every minute (`LATE_CONTEXT_RETRY`). A manual run tries them all.
+- To back off, set `BROKER_ACTIVITY_POLL_MINUTES` (1 to 30) in the App Service configuration and restart; no deploy is needed. `get_schwab_status` reports the interval in force as `poller.interval_minutes`, and `GET /api/v1/account-activity/status` reports the schedule.
+- After a change, check `broker_sync_runs`: one `ok` row per interval, each finishing well inside it.
 
 ## Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `BROKER_ACTIVITY_POLL_ENABLED` | `true` | Build and schedule the poller |
+| `BROKER_ACTIVITY_POLL_MINUTES` | `1` | Minutes between scheduled polls, held to 1 through 30 |
 | `BROKER_ACTIVITY_USER_ID` | empty | `users.id` (Entra OID) that owns the pulled rows. Empty: the single active admin user, else the single user, else the run records an error |
 | `BROKER_ACCOUNT_LABELS` | empty | Labels by the last four digits of the account number, e.g. `7892=Options,1234=IRA`. Unlabelled accounts show as `…7892` |
 | `BROKER_ACTIVITY_DISPLAY_TZ` | `America/Chicago` | Wall-clock zone of `trade_datetime` in the fill rows, the zone the statement exports use |

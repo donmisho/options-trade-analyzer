@@ -379,7 +379,7 @@ async def lifespan(app: FastAPI):
     init_agent_telemetry(appinsights_cs)
 
     # 8. APScheduler: the Position Monitor Agent (4:15pm ET) and the account activity
-    #    poller (every 15 minutes in market hours) share one scheduler.
+    #    poller (every minute in market hours) share one scheduler.
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.triggers.cron import CronTrigger
     scheduler = AsyncIOScheduler()
@@ -428,14 +428,19 @@ async def lifespan(app: FastAPI):
         )
 
     if account_activity_sync is not None:
-        # Fires every 15 minutes from 09:00 to 16:45 ET; the run itself stands down
-        # before 09:30, so the first pull is at the open and the last at 16:45.
+        # OTA-866: fires every BROKER_ACTIVITY_POLL_MINUTES (default 1) from 09:00 to 16:59 ET,
+        # forty seconds into the minute so it does not start with the signal monitor
+        # (second 10). The run itself stands down before 09:30 and after 16:45, so the
+        # first pull is at the open. A run still going when the next one is due is skipped.
+        from app.agents.account_activity_sync import poll_minutes
+
         async def _scheduled_activity_run():
             from app.models.session import async_session
             async with async_session() as db:
                 try:
                     result = await account_activity_sync.run(db=db, trigger="schedule")
-                    if result.status != "skipped":
+                    # The poller logs every run itself; this line marks the ones that stored something or failed.
+                    if result.status == "error" or result.transactions_new or result.orders_upserted or result.contexts_captured:
                         logger.info(
                             f"Scheduled account activity sync: {result.status}, "
                             f"{result.transactions_new} new fills, {result.orders_upserted} orders, "
@@ -448,7 +453,7 @@ async def lifespan(app: FastAPI):
 
         scheduler.add_job(
             _scheduled_activity_run,
-            CronTrigger(day_of_week="mon-fri", hour="9-16", minute="*/15", timezone="America/New_York"),
+            CronTrigger(day_of_week="mon-fri", hour="9-16", minute=f"*/{poll_minutes()}", second=40, timezone="America/New_York"),
             id="account_activity",
             max_instances=1,
             coalesce=True,

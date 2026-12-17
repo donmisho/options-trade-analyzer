@@ -2,7 +2,7 @@
 Working orders read path: the broker_orders rows that are still resting at the broker,
 in the rows the Short-DTE Trade Lab dashboard reads to show the stop behind each open
 position. Nothing here calls Schwab: the account activity poller keeps broker_orders
-current every 15 minutes in market hours, so a row is as fresh as the last poll.
+current every minute in market hours, so a row is as fresh as the last poll.
 Always user-scoped.
 """
 
