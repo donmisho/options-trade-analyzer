@@ -5,10 +5,11 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.api.mcp_routes as mcp_routes
-from app.models.database import Base, BrokerAccount, BrokerOrder, BrokerSyncRun, User
+from app.models.database import Base, BrokerAccount, BrokerOrder, BrokerSyncRun, BrokerTransaction, User
 from app.providers.schwab_account import option_symbol
 from app.services.broker_activity import normalize_order
 from app.services.working_orders import ORDER_COLUMNS, list_working_order_rows, order_role
@@ -116,12 +117,58 @@ async def test_filters_and_user_scope():
         assert capped["count"] == 1 and capped["truncated"] is True
 
 
+def fill(account_id, activity_id, when, captured):
+    return BrokerTransaction(user_id="user-don", account_id=account_id, provider="schwab", activity_id=activity_id, transaction_type="TRADE", raw_json="{}",
+                             time=when, trade_date=when.date(), captured_at=captured)
+
+
 @pytest.mark.asyncio
 async def test_an_order_older_than_the_repoll_window_is_counted_not_returned():
+    """The account's newest fill before the run is 12-01, so the run re-read its orders from 11-21 on."""
     async with _sessions() as db:
-        await store(db, bracket(entered="2026-11-20T15:31:00+0000"))           # eleven days before the window start
+        db.add(fill(1, 501, datetime(2026, 12, 1, 15, 0), SYNCED - timedelta(minutes=15)))
+        await store(db, bracket(entered="2026-11-20T15:31:00+0000"))
         result = await list_working_order_rows(db, "user-don")
         assert result["count"] == 0 and result["unconfirmed_older_orders"] == 2
+
+
+@pytest.mark.asyncio
+async def test_the_repoll_cutoff_is_each_accounts_own():
+    """
+    The IRA last traded on 11-05, so its orders are re-read from 10-26 on and its 11-20
+    order is current. The Options account traded on 12-01: its 11-20 order is not re-read,
+    though the run's window_start (the earlier of the two) would have let it through.
+    """
+    async with _sessions() as db:
+        before = SYNCED - timedelta(minutes=15)
+        db.add(fill(1, 501, datetime(2026, 12, 1, 15, 0), before))
+        db.add(fill(2, 502, datetime(2026, 11, 5, 15, 0), before))
+        # stored by the last run itself: it was not there when the run chose its window
+        db.add(fill(2, 503, datetime(2026, 12, 1, 19, 0), SYNCED - timedelta(seconds=5)))
+        run = (await db.execute(select(BrokerSyncRun))).scalars().one()
+        run.window_start = datetime(2026, 11, 2, 15, 0)
+        await store(db, bracket(order_id=7001, entered="2026-11-20T15:31:00+0000"), account_id=1)
+        await store(db, bracket(order_id=8001, entered="2026-11-20T15:31:00+0000"), account_id=2)
+        result = await list_working_order_rows(db, "user-don")
+        assert {r["account"] for r in result["rows"]} == {"IRA"} and result["count"] == 2
+        assert result["unconfirmed_older_orders"] == 2
+
+
+@pytest.mark.asyncio
+async def test_an_account_with_no_fills_is_read_as_a_first_run():
+    async with _sessions() as db:
+        await store(db, bracket(order_id=7001, entered="2026-11-20T15:31:00+0000"))    # inside 59 + 7 days
+        await store(db, bracket(order_id=8001, entered="2026-09-20T15:31:00+0000"))    # outside
+        result = await list_working_order_rows(db, "user-don")
+        assert result["count"] == 2 and result["unconfirmed_older_orders"] == 2
+
+
+def test_the_windows_mirror_the_pollers():
+    from app.agents import account_activity_sync as poller
+    from app.services import working_orders
+    assert working_orders.REPOLL_WINDOW == poller.ORDER_OVERLAP
+    assert working_orders.TRANSACTION_OVERLAP == poller.TRANSACTION_OVERLAP
+    assert working_orders.FIRST_RUN_DAYS == poller.FIRST_RUN_DAYS
 
 
 @pytest.mark.asyncio
@@ -139,6 +186,9 @@ def test_roles():
     assert order_role(order("STOP_LIMIT", "CLOSING")) == "stop"
     assert order_role(order("TRAILING_STOP", "CLOSING")) == "stop"
     assert order_role(order("LIMIT", "CLOSING")) == "target"
+    assert order_role(order("NET_DEBIT", "CLOSING")) == "target"     # a credit spread bought back
+    assert order_role(order("NET_CREDIT", "CLOSING")) == "target"    # a debit spread sold
+    assert order_role(order("NET_DEBIT", "OPENING")) == "entry"
     assert order_role(order("MARKET", "CLOSING")) == "other"
     assert order_role(order("LIMIT", "OPENING")) == "entry"
     assert order_role(order("LIMIT", None)) == "other"

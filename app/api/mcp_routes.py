@@ -1018,8 +1018,8 @@ async def get_working_orders(
     Each row is one order, or one child of an OCO or trigger bracket, whose status
     is not finished (WORKING, AWAITING_PARENT_ORDER, AWAITING_STOP_CONDITION,
     PENDING_ACTIVATION, QUEUED and the like). role is "stop" (a closing STOP,
-    STOP_LIMIT or TRAILING_STOP), "target" (a closing LIMIT), "entry" (an opening
-    order) or "other". stop_price is the trigger of a stop; price is the limit of a
+    STOP_LIMIT or TRAILING_STOP), "target" (a closing LIMIT, or NET_DEBIT or
+    NET_CREDIT on a spread), "entry" (an opening order) or "other". stop_price is the trigger of a stop; price is the limit of a
     target, an entry or a stop-limit. A trailing stop carries stop_price_offset and
     its link basis and type instead of a fixed stop_price. strike is "580" or, for
     a vertical, "580/585"; option_symbol is the primary leg.
@@ -1032,8 +1032,8 @@ async def get_working_orders(
 
     Returns:
         {"columns": [...], "rows": [{...}], "count": n, "truncated",
-        "unconfirmed_older_orders" (orders entered before the poller's 7-day order
-        window, left out because their status is no longer re-read), "synced_at"
+        "unconfirmed_older_orders" (orders entered before their account's order
+        window at the last poll, left out because their status is no longer re-read), "synced_at"
         (end of the poller's last good run, display zone), "sync_age_seconds",
         "as_of", "display_tz", "source": "broker_orders"}, newest order first.
         Returns an error object with error_code if the caller is not provisioned
