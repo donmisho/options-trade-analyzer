@@ -462,7 +462,15 @@ async def lifespan(app: FastAPI):
             from app.models.session import async_session
             async with async_session() as db:
                 try:
-                    await signal_monitor.run(db=db, trigger="schedule")
+                    result = await signal_monitor.run(db=db, trigger="schedule")
+                    every = settings.trade_candidates_log_minutes
+                    if result.status == "ok" and every > 0 and datetime.now(timezone.utc).minute % every == 0:
+                        from app.ota_adapters.engine_runtime import get_engine_runtime
+                        from app.services.trade_candidates import log_trade_candidates
+                        await log_trade_candidates(
+                            db, provider_factory.get_market_data(settings.default_market_data_provider),
+                            get_engine_runtime(),
+                        )
                 except Exception as e:
                     logger.error(f"Scheduled signal monitor run failed: {e}")
 

@@ -1372,6 +1372,70 @@ async def get_signals(symbols: str | None = None, status: str | None = None) -> 
 
 
 # ---------------------------------------------------------------------------
+# MCP Tool — trade candidates (the INTRADAY strategies of the Insight Engine)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+async def get_trade_candidates(symbols: str | None = None, strategy: str | None = None,
+                               dte_min: int | None = None, dte_max: int | None = None) -> dict:
+    """Get the call (GO, WEAK, WAIT or NO) on one short-dated option per underlying.
+
+    One row per underlying: the contract on the side of the day's net change,
+    strike nearest the money at the nearest expiry inside the DTE range, and the
+    Insight Engine's call on it from four checks: day (the day's move has a
+    side), trend (with the day), window (time of day) and cost (spread). Each
+    check carries a state: g passes, w short of it, r blocks, u no reading.
+    Rules, thresholds and weights are engine configuration. Day and trend come
+    from the signal monitor, so a name it does not watch reads WAIT. Account
+    locks are not applied.
+
+    Args:
+        symbols: Comma list of underlyings. Omit for the monitor's list.
+        strategy: Which INTRADAY strategy to apply. Omit for the default.
+        dte_min, dte_max: Days-to-expiry range. Omit for the strategy's own.
+
+    Returns:
+        {"columns": [...], "rows": [{...}], "count", "strategy", "strategies",
+        "dte_min", "dte_max", "config_version", "as_of", "truncated",
+        "auth_error"}, or an error object with error_code.
+    """
+    from app.ota_adapters.engine_runtime import get_engine_runtime
+    from app.services import trade_candidates
+
+    t0 = time.monotonic()
+    user_id = _get_mcp_user_id()
+    if not user_id:
+        return {"error": True, "error_code": "UNAUTHENTICATED", "message": "No provisioned user for this token."}
+
+    async def observe(success: bool, error_code: Optional[str] = None) -> None:
+        try:
+            async with async_session() as db:
+                await mcp_tool_observability("get_trade_candidates", ticker=None, user_id=user_id,
+                                             latency_ms=int((time.monotonic() - t0) * 1000), success=success,
+                                             error_code=error_code, db=db)
+        except Exception:
+            pass
+
+    wanted = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
+    try:
+        runtime = get_engine_runtime()
+        async with async_session() as db:
+            out = await trade_candidates.get_trade_candidates(
+                db, _get_provider(), runtime, user_id, symbols=wanted or None,
+                strategy_key=strategy, dte_min=dte_min, dte_max=dte_max,
+            )
+    except trade_candidates.CandidatesUnavailable as e:
+        await observe(False, "NOT_CONFIGURED")
+        return {"error": True, "error_code": "NOT_CONFIGURED", "message": str(e)}
+    except Exception as e:
+        logger.error(f"get_trade_candidates failed: {e}")
+        await observe(False, "UNAVAILABLE")
+        return {"error": True, "error_code": "UNAVAILABLE", "message": str(e)}
+    await observe(True)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # MCP Tool — Schwab connection + poller status (dashboard header pill)
 # ---------------------------------------------------------------------------
 

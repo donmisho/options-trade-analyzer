@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     signal_monitor_symbols: str = ""
     # Schwab calls in flight at once during a run.
     signal_monitor_concurrency: int = 4
+    # Every this many minutes, after a good monitor run, each INTRADAY strategy's call on the
+    # watched names is written to bronze_evaluations. 0 turns the log off.
+    trade_candidates_log_minutes: int = 5
 
     # --- SSL for local HTTPS (Schwab OAuth requires it) ---
     ssl_certfile: Optional[str] = None
